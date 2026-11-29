@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -326,5 +327,90 @@ func TestSpotDescriptionEligibilityBoundary(t *testing.T) {
 	}
 	if !strings.Contains(SpotDescription, "does not establish business criticality") {
 		t.Error("SpotDescription should state it does not establish business criticality")
+	}
+}
+
+func connectTestClient(t *testing.T) *mcp.ClientSession {
+	t.Helper()
+	ctx := context.Background()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+
+	ss, err := New(Config{}, nil, "test").server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).
+		Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+func TestMCPToolContractUnchanged(t *testing.T) {
+	cs := connectTestClient(t)
+
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+
+	want := map[string]string{
+		"analyze":        AnalyzeDescription,
+		"spot_readiness": SpotDescription,
+		"reconcile":      ReconcileDescription,
+	}
+	if len(res.Tools) != len(want) {
+		t.Fatalf("tools = %d, want %d", len(res.Tools), len(want))
+	}
+	for _, tool := range res.Tools {
+		desc, ok := want[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %q", tool.Name)
+			continue
+		}
+		if tool.Description != desc {
+			t.Errorf("%s description changed", tool.Name)
+		}
+		if tool.InputSchema == nil {
+			t.Errorf("%s advertises no input schema", tool.Name)
+		}
+	}
+}
+
+func TestMCPReconcileInputSchemaUnchanged(t *testing.T) {
+	cs := connectTestClient(t)
+
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+
+	var schema []byte
+	for _, tool := range res.Tools {
+		if tool.Name == "reconcile" {
+			schema, err = json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatalf("marshal schema: %v", err)
+			}
+		}
+	}
+	if schema == nil {
+		t.Fatal("reconcile tool is not advertised")
+	}
+
+	var doc struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(schema, &doc); err != nil {
+		t.Fatalf("schema is not a JSON Schema object: %v", err)
+	}
+	for _, field := range []string{"provider", "days"} {
+		if _, ok := doc.Properties[field]; !ok {
+			t.Errorf("reconcile schema lost the %q property: %s", field, schema)
+		}
 	}
 }

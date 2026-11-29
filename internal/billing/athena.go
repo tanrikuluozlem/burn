@@ -443,12 +443,17 @@ func (a *AthenaClient) executeQuery(ctx context.Context, sql string) ([][]string
 	return rows, scanned, nil
 }
 
+const athenaStopTimeout = 5 * time.Second
+
 func (a *AthenaClient) waitForQuery(ctx context.Context, executionID string) error {
 	for {
 		result, err := a.client.GetQueryExecution(ctx, &athena.GetQueryExecutionInput{
 			QueryExecutionId: aws.String(executionID),
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				a.stopQuery(ctx, executionID)
+			}
 			return fmt.Errorf("get query execution: %w", err)
 		}
 
@@ -468,9 +473,22 @@ func (a *AthenaClient) waitForQuery(ctx context.Context, executionID string) err
 
 		select {
 		case <-ctx.Done():
+			a.stopQuery(ctx, executionID)
 			return ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
+	}
+}
+
+// The caller's context is already done, so cleanup needs its own.
+func (a *AthenaClient) stopQuery(ctx context.Context, executionID string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), athenaStopTimeout)
+	defer cancel()
+
+	if _, err := a.client.StopQueryExecution(cleanup, &athena.StopQueryExecutionInput{
+		QueryExecutionId: aws.String(executionID),
+	}); err != nil {
+		slog.Debug("could not stop abandoned athena query", "execution_id", executionID)
 	}
 }
 

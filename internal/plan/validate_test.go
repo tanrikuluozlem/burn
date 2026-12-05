@@ -17,24 +17,41 @@ func record(tool, data string) Evidence {
 	}
 }
 
-// Three shapes: fully measured, measured but unpriceable, not measured.
+// Five shapes: fully measured, not measured, savings withheld, separate
+// resource components, and a negative cpu component.
 const workloadsDoc = `{"version":3,` +
 	`"not_collected":["hpa","rollout_strategy"],` +
 	`"workloads":[` +
 	`{"kind":"Deployment","namespace":"prod","name":"api",` +
 	`"current_cpu_millicores":2000,"current_mem_bytes":4294967296,` +
 	`"candidate_cpu_millicores":450,"candidate_mem_bytes":2147483648,` +
+	`"candidate_cpu_savings_monthly":100,"candidate_mem_savings_monthly":27.4,` +
 	`"candidate_allocation_savings_monthly":127.4},` +
 	`{"kind":"StatefulSet","namespace":"db","name":"pg",` +
 	`"current_cpu_millicores":null,"current_mem_bytes":null,` +
 	`"candidate_cpu_millicores":null,"candidate_mem_bytes":null,` +
+	`"candidate_cpu_savings_monthly":null,"candidate_mem_savings_monthly":null,` +
 	`"candidate_allocation_savings_monthly":null,` +
 	`"blockers":["no pod-level recommendation"]},` +
 	`{"kind":"Deployment","namespace":"prod","name":"web",` +
 	`"current_cpu_millicores":1000,"current_mem_bytes":1073741824,` +
 	`"candidate_cpu_millicores":300,"candidate_mem_bytes":null,` +
+	`"candidate_cpu_savings_monthly":null,"candidate_mem_savings_monthly":null,` +
 	`"candidate_allocation_savings_monthly":null,` +
-	`"blockers":["cpu candidate savings withheld: not every scheduled pod was analyzed"]}]}`
+	`"blockers":["cpu candidate savings withheld: not every scheduled pod was analyzed"]},` +
+	`{"kind":"Deployment","namespace":"prod","name":"measured",` +
+	`"current_cpu_millicores":2000,"current_mem_bytes":4294967296,` +
+	`"candidate_cpu_millicores":450,"candidate_mem_bytes":1610612736,` +
+	`"candidate_cpu_savings_monthly":31,"candidate_mem_savings_monthly":12.5,` +
+	`"candidate_allocation_savings_monthly":43.5},` +
+	`{"kind":"Deployment","namespace":"prod","name":"mixed",` +
+	`"current_requests_uniform":false,` +
+	`"current_cpu_millicores":null,"current_mem_bytes":null,` +
+	`"candidate_cpu_millicores":4500,"candidate_mem_bytes":1610612736,` +
+	`"candidate_cpu_savings_monthly":-16,"candidate_mem_savings_monthly":25,` +
+	`"candidate_allocation_savings_monthly":9,` +
+	`"blockers":["pods do not share the same requests",` +
+	`"cpu candidate is above the current request of 1 of 2 analyzed pods"]}]}`
 
 func at(e Evidence, path string) EvidenceRef {
 	return EvidenceRef{EvidenceID: e.ID, Path: path}
@@ -319,10 +336,12 @@ func TestValidateRejectsPlanWithNoCitations(t *testing.T) {
 func TestValidateRejectsNullEvidenceValue(t *testing.T) {
 	p, ledger := validPlan()
 	p.Target = Target{Kind: "StatefulSet", Namespace: "db", Name: "pg"}
+	p.Blockers = []string{"no pod-level recommendation"}
 	p.Current = Resources{}
-	p.Proposed = Resources{}
-	p.ExpectedSavings = &Value{Amount: 0,
-		Source: at(ledger[0], "workloads.1.candidate_allocation_savings_monthly")}
+	p.Proposed = Resources{
+		CPUMillicores: &Value{Amount: 0, Source: at(ledger[0], "workloads.1.candidate_cpu_millicores")},
+	}
+	p.ExpectedSavings = nil
 
 	err := Validate(p, ledger)
 	if err == nil {
@@ -338,8 +357,13 @@ func TestValidateRejectsNonFiniteAmount(t *testing.T) {
 		p, ledger := validPlan()
 		p.ExpectedSavings.Amount = amount
 
-		if err := Validate(p, ledger); err == nil {
+		err := Validate(p, ledger)
+		if err == nil {
 			t.Errorf("amount %v: expected rejection", amount)
+			continue
+		}
+		if !strings.Contains(err.Error(), "finite") {
+			t.Errorf("amount %v: error should name the finite-value rule, got %v", amount, err)
 		}
 	}
 }
@@ -513,4 +537,244 @@ func TestPlanCarriesNoExecutableField(t *testing.T) {
 	}
 
 	walk(reflect.TypeOf(Plan{}), "")
+}
+
+// savingsPlan targets the fully measured workload at index 3, whose resource
+// components are 31.00 CPU and 12.50 memory, summing to 43.50.
+func savingsPlan() (*Plan, Evidence) {
+	workloads := record(WorkloadsTool, workloadsDoc)
+	p := &Plan{
+		SchemaVersion:            SchemaVersion,
+		ID:                       "run-savings",
+		CreatedAt:                time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+		Goal:                     "reduce cost without reliability risk",
+		Readiness:                ReadinessInvestigation,
+		Target:                   Target{Kind: "Deployment", Namespace: "prod", Name: "measured"},
+		Confidence:               "medium",
+		UnsupportedPrerequisites: []string{"hpa", "rollout_strategy"},
+	}
+	return p, workloads
+}
+
+func proposeCPU(p *Plan, w Evidence) {
+	p.Proposed.CPUMillicores = &Value{Amount: 450, Source: at(w, "workloads.3.candidate_cpu_millicores")}
+}
+
+func proposeMemory(p *Plan, w Evidence) {
+	p.Proposed.MemoryBytes = &Value{Amount: 1610612736, Source: at(w, "workloads.3.candidate_mem_bytes")}
+}
+
+func TestValidateRejectsCombinedSavingsForCPUOnlyChange(t *testing.T) {
+	p, w := savingsPlan()
+	proposeCPU(p, w)
+	p.ExpectedSavings = &Value{Amount: 43.5, Source: at(w, "workloads.3.candidate_allocation_savings_monthly")}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a cpu-only change claiming the combined figure to be rejected")
+	}
+	if !strings.Contains(err.Error(), pathCPUSavings) {
+		t.Errorf("error should name the required field, got %v", err)
+	}
+}
+
+func TestValidateAcceptsCPUSavingsForCPUOnlyChange(t *testing.T) {
+	p, w := savingsPlan()
+	proposeCPU(p, w)
+	p.ExpectedSavings = &Value{Amount: 31, Source: at(w, "workloads.3."+pathCPUSavings)}
+
+	if err := Validate(p, []Evidence{w}); err != nil {
+		t.Fatalf("a cpu-only change citing its own saving should be valid: %v", err)
+	}
+}
+
+func TestValidateRejectsCombinedSavingsForMemoryOnlyChange(t *testing.T) {
+	p, w := savingsPlan()
+	proposeMemory(p, w)
+	p.ExpectedSavings = &Value{Amount: 43.5, Source: at(w, "workloads.3.candidate_allocation_savings_monthly")}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a memory-only change claiming the combined figure to be rejected")
+	}
+	if !strings.Contains(err.Error(), pathMemSavings) {
+		t.Errorf("error should name the required field, got %v", err)
+	}
+}
+
+func TestValidateAcceptsMemorySavingsForMemoryOnlyChange(t *testing.T) {
+	p, w := savingsPlan()
+	proposeMemory(p, w)
+	p.ExpectedSavings = &Value{Amount: 12.5, Source: at(w, "workloads.3."+pathMemSavings)}
+
+	if err := Validate(p, []Evidence{w}); err != nil {
+		t.Fatalf("a memory-only change citing its own saving should be valid: %v", err)
+	}
+}
+
+func TestValidateAcceptsCombinedSavingsForBothResources(t *testing.T) {
+	p, w := savingsPlan()
+	proposeCPU(p, w)
+	proposeMemory(p, w)
+	p.ExpectedSavings = &Value{Amount: 43.5, Source: at(w, "workloads.3.candidate_allocation_savings_monthly")}
+
+	if err := Validate(p, []Evidence{w}); err != nil {
+		t.Fatalf("a combined change citing the combined saving should be valid: %v", err)
+	}
+}
+
+func TestValidateRejectsResourceSavingsForCombinedChange(t *testing.T) {
+	p, w := savingsPlan()
+	proposeCPU(p, w)
+	proposeMemory(p, w)
+	p.ExpectedSavings = &Value{Amount: 31, Source: at(w, "workloads.3."+pathCPUSavings)}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a combined change citing only the cpu saving to be rejected")
+	}
+	if !strings.Contains(err.Error(), pathAllocationSavings) {
+		t.Errorf("error should name the required field, got %v", err)
+	}
+}
+
+func TestValidateRejectsSavingsWithoutAProposedChange(t *testing.T) {
+	p, w := savingsPlan()
+	p.Current.CPUMillicores = &Value{Amount: 2000, Source: at(w, "workloads.3.current_cpu_millicores")}
+	p.ExpectedSavings = &Value{Amount: 43.5, Source: at(w, "workloads.3.candidate_allocation_savings_monthly")}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected savings claimed without a proposed change to be rejected")
+	}
+	if !strings.Contains(err.Error(), "expected_savings") {
+		t.Errorf("error should name the failing field, got %v", err)
+	}
+}
+
+func TestValidateRejectsNegativeSavings(t *testing.T) {
+	p, w := savingsPlan()
+	p.Target = Target{Kind: "Deployment", Namespace: "prod", Name: "mixed"}
+	p.Blockers = []string{
+		"pods do not share the same requests",
+		"cpu candidate is above the current request of 1 of 2 analyzed pods",
+	}
+	p.Proposed.CPUMillicores = &Value{Amount: 4500, Source: at(w, "workloads.4.candidate_cpu_millicores")}
+	p.ExpectedSavings = &Value{Amount: -16, Source: at(w, "workloads.4."+pathCPUSavings)}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a negative saving to be rejected even though it matches the evidence")
+	}
+	if !strings.Contains(err.Error(), "increases allocated cost") {
+		t.Errorf("error should explain why a negative figure is not a saving, got %v", err)
+	}
+}
+
+func TestValidateRejectsWithheldResourceSavings(t *testing.T) {
+	p, w := savingsPlan()
+	p.Target = Target{Kind: "Deployment", Namespace: "prod", Name: "web"}
+	p.Blockers = []string{"cpu candidate savings withheld: not every scheduled pod was analyzed"}
+	p.Proposed.CPUMillicores = &Value{Amount: 300, Source: at(w, "workloads.2.candidate_cpu_millicores")}
+	p.ExpectedSavings = &Value{Amount: 12, Source: at(w, "workloads.2."+pathCPUSavings)}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a withheld resource saving to be rejected")
+	}
+	if !strings.Contains(err.Error(), "null") {
+		t.Errorf("error should say the evidence holds nothing there, got %v", err)
+	}
+}
+
+func TestValidateRejectsSavingsFromAnotherWorkload(t *testing.T) {
+	p, w := savingsPlan()
+	proposeCPU(p, w)
+	p.ExpectedSavings = &Value{Amount: 100, Source: at(w, "workloads.0."+pathCPUSavings)}
+
+	if err := Validate(p, []Evidence{w}); err == nil {
+		t.Fatal("expected a saving cited from a different workload to be rejected")
+	}
+}
+
+// Mixed resource savings.
+func mixedPlan() (*Plan, Evidence) {
+	workloads := record(WorkloadsTool, workloadsDoc)
+	p := &Plan{
+		SchemaVersion: SchemaVersion,
+		ID:            "run-mixed",
+		CreatedAt:     time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+		Goal:          "reduce cost without reliability risk",
+		Readiness:     ReadinessInvestigation,
+		Target:        Target{Kind: "Deployment", Namespace: "prod", Name: "mixed"},
+		Confidence:    "medium",
+		Blockers: []string{
+			"pods do not share the same requests",
+			"cpu candidate is above the current request of 1 of 2 analyzed pods",
+		},
+		UnsupportedPrerequisites: []string{"hpa", "rollout_strategy"},
+	}
+	return p, workloads
+}
+
+func TestValidateKeepsMixedResourceComponentsIntact(t *testing.T) {
+	w := record(WorkloadsTool, workloadsDoc)
+
+	for _, want := range []struct {
+		path   string
+		amount float64
+	}{
+		{"workloads.4." + pathCPUSavings, -16},
+		{"workloads.4." + pathMemSavings, 25},
+		{"workloads.4." + pathAllocationSavings, 9},
+	} {
+		got, err := resolve(w.Data, want.path)
+		if err != nil {
+			t.Fatalf("resolve(%s) error = %v", want.path, err)
+		}
+		if got != want.amount {
+			t.Errorf("%s = %v, want %v", want.path, got, want.amount)
+		}
+	}
+}
+
+func TestValidateAcceptsMixedResourceNetReduction(t *testing.T) {
+	p, w := mixedPlan()
+	p.Proposed = Resources{
+		CPUMillicores: &Value{Amount: 4500, Source: at(w, "workloads.4.candidate_cpu_millicores")},
+		MemoryBytes:   &Value{Amount: 1610612736, Source: at(w, "workloads.4.candidate_mem_bytes")},
+	}
+	p.ExpectedSavings = &Value{Amount: 9, Source: at(w, "workloads.4."+pathAllocationSavings)}
+
+	if err := Validate(p, []Evidence{w}); err != nil {
+		t.Fatalf("a combined change citing its net allocation reduction should be valid: %v", err)
+	}
+}
+
+func TestValidateRejectsNetReductionForCPUOnlyChange(t *testing.T) {
+	p, w := mixedPlan()
+	p.Proposed = Resources{
+		CPUMillicores: &Value{Amount: 4500, Source: at(w, "workloads.4.candidate_cpu_millicores")},
+	}
+	p.ExpectedSavings = &Value{Amount: 9, Source: at(w, "workloads.4."+pathAllocationSavings)}
+
+	err := Validate(p, []Evidence{w})
+	if err == nil {
+		t.Fatal("expected a cpu-only change to be refused the net allocation reduction")
+	}
+	if !strings.Contains(err.Error(), pathCPUSavings) {
+		t.Errorf("error should name the required field, got %v", err)
+	}
+}
+
+func TestValidateAcceptsMixedMemoryOnlySavings(t *testing.T) {
+	p, w := mixedPlan()
+	p.Proposed = Resources{
+		MemoryBytes: &Value{Amount: 1610612736, Source: at(w, "workloads.4.candidate_mem_bytes")},
+	}
+	p.ExpectedSavings = &Value{Amount: 25, Source: at(w, "workloads.4."+pathMemSavings)}
+
+	if err := Validate(p, []Evidence{w}); err != nil {
+		t.Fatalf("a memory-only change citing its own saving should be valid: %v", err)
+	}
 }

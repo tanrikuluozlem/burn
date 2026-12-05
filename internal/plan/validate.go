@@ -10,13 +10,15 @@ import (
 
 var confidenceLevels = map[string]bool{"low": true, "medium": true, "high": true}
 
-// Required evidence field for each plan value.
+// Evidence field paths.
 const (
-	pathCurrentCPU   = "current_cpu_millicores"
-	pathCurrentMem   = "current_mem_bytes"
-	pathCandidateCPU = "candidate_cpu_millicores"
-	pathCandidateMem = "candidate_mem_bytes"
-	pathSavings      = "candidate_allocation_savings_monthly"
+	pathCurrentCPU        = "current_cpu_millicores"
+	pathCurrentMem        = "current_mem_bytes"
+	pathCandidateCPU      = "candidate_cpu_millicores"
+	pathCandidateMem      = "candidate_mem_bytes"
+	pathCPUSavings        = "candidate_cpu_savings_monthly"
+	pathMemSavings        = "candidate_mem_savings_monthly"
+	pathAllocationSavings = "candidate_allocation_savings_monthly"
 )
 
 // Numbers arrive by different arithmetic, so agreement is a tolerance. The
@@ -49,6 +51,13 @@ type anchor struct {
 
 func (a anchor) String() string {
 	return fmt.Sprintf("%s workloads.%d", a.evidenceID, a.index)
+}
+
+// citation pairs a plan value with the evidence field it must come from.
+type citation struct {
+	name   string
+	value  *Value
+	suffix string
 }
 
 // Validate resolves every number to the evidence it cites and confirms that
@@ -85,16 +94,23 @@ func Validate(p *Plan, ledger []Evidence) error {
 		index[e.ID] = e
 	}
 
-	cited := []struct {
-		name   string
-		value  *Value
-		suffix string
-	}{
+	cited := []citation{
 		{"current.cpu_millicores", p.Current.CPUMillicores, pathCurrentCPU},
 		{"current.memory_bytes", p.Current.MemoryBytes, pathCurrentMem},
 		{"proposed.cpu_millicores", p.Proposed.CPUMillicores, pathCandidateCPU},
 		{"proposed.memory_bytes", p.Proposed.MemoryBytes, pathCandidateMem},
-		{"expected_savings", p.ExpectedSavings, pathSavings},
+	}
+
+	if p.ExpectedSavings != nil {
+		suffix, err := savingsPath(p.Proposed)
+		if err != nil {
+			return fmt.Errorf("expected_savings: %w", err)
+		}
+		if finite(p.ExpectedSavings.Amount) && p.ExpectedSavings.Amount < 0 {
+			return fmt.Errorf("expected_savings: claims %v: a change that increases allocated cost is not a saving",
+				p.ExpectedSavings.Amount)
+		}
+		cited = append(cited, citation{"expected_savings", p.ExpectedSavings, suffix})
 	}
 
 	var at *anchor
@@ -134,6 +150,18 @@ func Validate(p *Plan, ledger []Evidence) error {
 			p.UnsupportedPrerequisites, doc.NotCollected)
 	}
 	return nil
+}
+
+func savingsPath(proposed Resources) (string, error) {
+	switch {
+	case proposed.CPUMillicores != nil && proposed.MemoryBytes != nil:
+		return pathAllocationSavings, nil
+	case proposed.CPUMillicores != nil:
+		return pathCPUSavings, nil
+	case proposed.MemoryBytes != nil:
+		return pathMemSavings, nil
+	}
+	return "", fmt.Errorf("no proposed resource change to price")
 }
 
 // Returns which workload the number came from, so the caller can require the

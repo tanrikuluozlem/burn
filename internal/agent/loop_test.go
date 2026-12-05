@@ -102,8 +102,8 @@ func evidenceAndPlan(t *testing.T) (plan.Evidence, *plan.Plan) {
 		t.Fatalf("decode evidence: %v", err)
 	}
 	w := doc.Workloads[0]
-	if w.CurrentCPUMillicores == nil || w.CandidateCPUMillicores == nil || w.CandidateAllocationSavingsMonthly == nil {
-		t.Fatalf("fixture produced no priced candidate: %+v", w)
+	if w.CurrentCPUMillicores == nil || w.CandidateCPUMillicores == nil || w.CandidateCPUSavingsMonthly == nil {
+		t.Fatalf("fixture produced no priced cpu candidate: %+v", w)
 	}
 
 	ref := func(path string) plan.EvidenceRef {
@@ -123,8 +123,8 @@ func evidenceAndPlan(t *testing.T) (plan.Evidence, *plan.Plan) {
 			CPUMillicores: &plan.Value{Amount: *w.CandidateCPUMillicores, Source: ref("workloads.0.candidate_cpu_millicores")},
 		},
 		ExpectedSavings: &plan.Value{
-			Amount: *w.CandidateAllocationSavingsMonthly,
-			Source: ref("workloads.0.candidate_allocation_savings_monthly"),
+			Amount: *w.CandidateCPUSavingsMonthly,
+			Source: ref("workloads.0.candidate_cpu_savings_monthly"),
 		},
 		Confidence:               "medium",
 		Blockers:                 w.Blockers,

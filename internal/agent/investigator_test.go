@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/tanrikuluozlem/burn/internal/advisor"
 	"github.com/tanrikuluozlem/burn/internal/analyzer"
 	"github.com/tanrikuluozlem/burn/internal/billing"
+	"github.com/tanrikuluozlem/burn/internal/collector"
 	"github.com/tanrikuluozlem/burn/internal/plan"
 )
 
@@ -169,5 +171,149 @@ func TestAnalyzeRejectsInvalidPeriod(t *testing.T) {
 	_, err := tools.Analyze(context.Background(), AnalyzeInput{Period: "7 days"})
 	if err == nil {
 		t.Fatal("expected an invalid period to be rejected before collecting")
+	}
+}
+
+func nodesOf(clouds ...collector.CloudProvider) []collector.NodeInfo {
+	nodes := make([]collector.NodeInfo, 0, len(clouds))
+	for _, c := range clouds {
+		nodes = append(nodes, collector.NodeInfo{CloudProvider: c})
+	}
+	return nodes
+}
+
+func TestDetectProviderNamesASingleSupportedCloud(t *testing.T) {
+	tests := map[string]struct {
+		nodes []collector.NodeInfo
+		want  string
+	}{
+		"aws only":        {nodesOf(collector.CloudAWS, collector.CloudAWS), providerAWS},
+		"azure only":      {nodesOf(collector.CloudAzure), providerAzure},
+		"aws and unknown": {nodesOf(collector.CloudAWS, collector.CloudUnknown), providerAWS},
+		"unknown and aws": {nodesOf(collector.CloudUnknown, collector.CloudAWS), providerAWS},
+		"azure, unknown":  {nodesOf(collector.CloudAzure, collector.CloudUnknown), providerAzure},
+	}
+
+	for name, tt := range tests {
+		got, err := detectProvider(tt.nodes)
+		if err != nil {
+			t.Errorf("%s: detectProvider() error = %v", name, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("%s: detectProvider() = %q, want %q", name, got, tt.want)
+		}
+	}
+}
+
+func TestDetectProviderRefusesToGuess(t *testing.T) {
+	tests := map[string]struct {
+		nodes []collector.NodeInfo
+		names string
+	}{
+		"gcp":              {nodesOf(collector.CloudGCP), "cannot reconcile"},
+		"gcp and unknown":  {nodesOf(collector.CloudGCP, collector.CloudUnknown), "cannot reconcile"},
+		"aws and gcp":      {nodesOf(collector.CloudAWS, collector.CloudGCP), "cannot reconcile"},
+		"unrecognised":     {nodesOf(collector.CloudProvider("oracle")), "cannot reconcile"},
+		"aws and azure":    {nodesOf(collector.CloudAWS, collector.CloudAzure), "spans"},
+		"unknown only":     {nodesOf(collector.CloudUnknown), "no node identifies"},
+		"no nodes":         {nil, "no nodes"},
+		"empty node slice": {[]collector.NodeInfo{}, "no nodes"},
+	}
+
+	for name, tt := range tests {
+		got, err := detectProvider(tt.nodes)
+		if err == nil {
+			t.Errorf("%s: detectProvider() = %q, want an error", name, got)
+			continue
+		}
+		if got != "" {
+			t.Errorf("%s: detectProvider() returned %q alongside an error", name, got)
+		}
+		if !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: error does not wrap ErrUnavailable: %v", name, err)
+		}
+		if !strings.Contains(err.Error(), tt.names) {
+			t.Errorf("%s: error should name the condition, got %v", name, err)
+		}
+	}
+}
+
+func TestDetectProviderIsOrderIndependent(t *testing.T) {
+	clouds := []collector.CloudProvider{
+		collector.CloudAWS, collector.CloudAzure, collector.CloudUnknown, collector.CloudGCP,
+	}
+
+	for i := range clouds {
+		for j := range clouds {
+			forward, errF := detectProvider(nodesOf(clouds[i], clouds[j]))
+			reverse, errR := detectProvider(nodesOf(clouds[j], clouds[i]))
+
+			if (errF == nil) != (errR == nil) {
+				t.Errorf("%s/%s: order changed success: %v then %v", clouds[i], clouds[j], errF, errR)
+				continue
+			}
+			if forward != reverse {
+				t.Errorf("%s/%s: order changed the provider: %q then %q", clouds[i], clouds[j], forward, reverse)
+			}
+			if errF != nil && errR != nil && errF.Error() != errR.Error() {
+				t.Errorf("%s/%s: order changed the error: %v then %v", clouds[i], clouds[j], errF, errR)
+			}
+		}
+	}
+}
+
+func TestDetectProviderReportsUnsupportedBeforeAmbiguous(t *testing.T) {
+	_, err := detectProvider(nodesOf(collector.CloudAWS, collector.CloudAzure, collector.CloudGCP))
+	if err == nil {
+		t.Fatal("expected an error for a cluster that is both unsupported and ambiguous")
+	}
+	if !strings.Contains(err.Error(), "cannot reconcile") {
+		t.Errorf("unsupported should win over ambiguous, got %v", err)
+	}
+}
+
+func TestDetectProviderErrorsNameNoInfrastructure(t *testing.T) {
+	nodes := []collector.NodeInfo{
+		{Name: "ip-10-0-7-42.eu-west-1.compute.internal", CloudProvider: collector.CloudGCP},
+	}
+
+	_, err := detectProvider(nodes)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), nodes[0].Name) {
+		t.Errorf("error echoes a node name: %v", err)
+	}
+}
+
+func TestDetectProviderIgnoresConfiguredBilling(t *testing.T) {
+	tl := &Tools{cfg: Config{
+		Athena: billing.AthenaConfig{
+			Database: "cur_db", Table: "cur_table", OutputLocation: "s3://bucket/out",
+		},
+		Azure: billing.AzureConfig{SubscriptionID: "sub-0000"},
+	}}
+	if err := tl.checkBillingConfig(providerAWS); err != nil {
+		t.Fatalf("fixture should have usable aws billing config: %v", err)
+	}
+
+	if _, err := detectProvider(nodesOf(collector.CloudGCP)); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+// The only billing branch reachable without a cluster.
+func TestReconcileRefusesNamedProviderBeforeCollecting(t *testing.T) {
+	tools := NewTools(Config{Kubeconfig: "/nonexistent/kubeconfig"}, nil)
+
+	for _, provider := range []string{providerAWS, providerAzure} {
+		_, err := tools.Reconcile(context.Background(), ReconcileInput{Provider: provider})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Errorf("provider %q: err = %v, want ErrUnavailable", provider, err)
+		}
+		if strings.Contains(err.Error(), "collector") {
+			t.Errorf("provider %q: reached cluster collection: %v", provider, err)
+		}
 	}
 }

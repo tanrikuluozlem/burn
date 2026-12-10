@@ -23,6 +23,9 @@ const (
 
 	defaultReconcileDays = 7
 	maxReconcileDays     = 365
+
+	providerAWS   = "aws"
+	providerAzure = "azure"
 )
 
 var validPeriod = regexp.MustCompile(`^\d{1,4}[smhdwy]$`)
@@ -107,9 +110,13 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 		return nil, err
 	}
 
+	// Detection fails before any billing client is built.
 	provider := in.Provider
 	if provider == "" {
-		provider = detectProvider(info.Nodes)
+		provider, err = detectProvider(info.Nodes)
+		if err != nil {
+			return nil, err
+		}
 		if err := t.checkBillingConfig(provider); err != nil {
 			return nil, err
 		}
@@ -121,7 +128,7 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 
 	var result *billing.ReconciliationReport
 	switch provider {
-	case "azure":
+	case providerAzure:
 		client, err := billing.NewAzureCostClient(ctx, t.cfg.Azure)
 		if err != nil {
 			return nil, fmt.Errorf("azure client: %w", err)
@@ -153,7 +160,7 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 }
 
 func (t *Tools) checkBillingConfig(provider string) error {
-	if provider == "azure" {
+	if provider == providerAzure {
 		if t.cfg.Azure.SubscriptionID == "" {
 			return fmt.Errorf("%w: azure subscription not set", ErrUnavailable)
 		}
@@ -195,13 +202,39 @@ func (t *Tools) report(ctx context.Context, namespace, period string) (*analyzer
 	return report, info, nil
 }
 
-func detectProvider(nodes []collector.NodeInfo) string {
+// detectProvider names the billing provider the caller left out. A wrong guess
+// reconciles against another cloud's bill, so anything but a single identified
+// supported cloud is an error.
+func detectProvider(nodes []collector.NodeInfo) (string, error) {
+	var aws, azure, unknown, unsupported bool
 	for _, n := range nodes {
-		if n.CloudProvider == collector.CloudAzure {
-			return "azure"
+		switch n.CloudProvider {
+		case collector.CloudAWS:
+			aws = true
+		case collector.CloudAzure:
+			azure = true
+		case collector.CloudUnknown:
+			unknown = true
+		default:
+			unsupported = true
 		}
 	}
-	return "aws"
+
+	// Unsupported before ambiguous: naming a provider would not help either way.
+	switch {
+	case unsupported:
+		return "", fmt.Errorf("%w: the cluster runs a cloud Burn cannot reconcile", ErrUnavailable)
+	case aws && azure:
+		return "", fmt.Errorf("%w: the cluster spans %s and %s, so name one with the provider argument",
+			ErrUnavailable, providerAWS, providerAzure)
+	case aws:
+		return providerAWS, nil
+	case azure:
+		return providerAzure, nil
+	case unknown:
+		return "", fmt.Errorf("%w: no node identifies its cloud, so name one with the provider argument", ErrUnavailable)
+	}
+	return "", fmt.Errorf("%w: the cluster reports no nodes", ErrUnavailable)
 }
 
 func costEvidence(report *analyzer.CostReport) (plan.Evidence, error) {

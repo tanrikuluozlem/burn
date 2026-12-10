@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -319,6 +320,81 @@ func TestPagingCoversCollidingNamesExactlyOnce(t *testing.T) {
 	for k, n := range seen {
 		if n != 1 {
 			t.Errorf("%s appeared %d times, want once", k, n)
+		}
+	}
+}
+
+// Validation sits above the existing clamps.
+func TestZeroPagingArgumentsStillReachTheDefaults(t *testing.T) {
+	l := newLedger()
+	var pods []analyzer.PodEfficiency
+	for i := range 30 {
+		pods = append(pods, overProvisionedPod("prod", fmt.Sprintf("api-%02d-1", i), "Deployment", fmt.Sprintf("api-%02d", i)))
+	}
+	if err := l.Append(workloadRecord(t, pods...)); err != nil {
+		t.Fatalf("Append() error = %v", err)
+	}
+
+	q := workloadQuery{Offset: 0, Limit: 0}
+	if err := q.validate(); err != nil {
+		t.Fatalf("zero paging arguments should be valid: %v", err)
+	}
+
+	page, err := l.ListWorkloads(q)
+	if err != nil {
+		t.Fatalf("ListWorkloads() error = %v", err)
+	}
+	if len(page.Workloads) != maxWorkloadPage {
+		t.Errorf("page holds %d workloads, want the default %d", len(page.Workloads), maxWorkloadPage)
+	}
+	if page.Offset != 0 {
+		t.Errorf("offset = %d, want 0", page.Offset)
+	}
+}
+
+func TestWorkloadQueryKeepsKindUnconstrained(t *testing.T) {
+	for _, kind := range []string{"", "Deployment", "StatefulSet", "DaemonSet", "Rollout", "SomeCustomKind"} {
+		if err := (&workloadQuery{Kind: kind}).validate(); err != nil {
+			t.Errorf("kind %q rejected: %v", kind, err)
+		}
+	}
+}
+
+func TestWorkloadQueryChecksIdentityFields(t *testing.T) {
+	valid := []workloadQuery{
+		{},
+		{Namespace: "prod", Name: "api"},
+		{Name: "api.v2"},
+		{Name: strings.Repeat("a", 253)},
+		{Offset: 5, Limit: 25},
+	}
+	for _, q := range valid {
+		if err := q.validate(); err != nil {
+			t.Errorf("%+v rejected: %v", q, err)
+		}
+	}
+
+	invalid := []workloadQuery{
+		{Namespace: "NOT_A_NS!"},
+		{Namespace: strings.Repeat("a", 64)},
+		{Name: strings.Repeat("a", 254)},
+		{Name: ".api"},
+		{Offset: -1},
+		{Limit: -1},
+		{Limit: maxWorkloadPage + 1},
+	}
+	for _, q := range invalid {
+		if err := q.validate(); err == nil {
+			t.Errorf("%+v should have been rejected", q)
+		}
+	}
+}
+
+func TestEvidenceQueryLeavesThePathToTheRecord(t *testing.T) {
+	id := plan.EvidenceID(plan.WorkloadsTool, []byte(`{}`))
+	for _, path := range []string{"", "workloads.0.kind", "a..b", ".a", "a."} {
+		if err := (&evidenceQuery{EvidenceID: id, Path: path}).validate(); err != nil {
+			t.Errorf("path %q rejected by the validator: %v", path, err)
 		}
 	}
 }

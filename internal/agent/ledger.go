@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,24 @@ type workloadQuery struct {
 	Name      string `json:"name,omitempty"`
 	Offset    int    `json:"offset,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
+}
+
+// Kind is unconstrained: a fixed list would go stale.
+func (q *workloadQuery) validate() error {
+	if err := checkNamespace(toolListWorkloads, q.Namespace); err != nil {
+		return err
+	}
+	if err := checkWorkloadName(toolListWorkloads, q.Name); err != nil {
+		return err
+	}
+	if q.Offset < 0 {
+		return fmt.Errorf("%s: offset cannot be negative", toolListWorkloads)
+	}
+	// Zero reaches the existing page-size default.
+	if q.Limit < 0 || q.Limit > maxWorkloadPage {
+		return fmt.Errorf("%s: limit must be between 1 and %d", toolListWorkloads, maxWorkloadPage)
+	}
+	return nil
 }
 
 // workloadRef carries identity and the path a plan cites, not figures.
@@ -147,6 +166,17 @@ func matches(q workloadQuery, w workloadCandidate) bool {
 type evidenceQuery struct {
 	EvidenceID string `json:"evidence_id"`
 	Path       string `json:"path,omitempty"`
+}
+
+// plan.EvidenceID hex-encodes eight bytes, so the width is fixed by contract.
+var evidenceID = regexp.MustCompile(patternEvidence)
+
+// Path is unchecked: walk reports a bad segment against the record itself.
+func (q *evidenceQuery) validate() error {
+	if !evidenceID.MatchString(q.EvidenceID) {
+		return fmt.Errorf("%s: evidence_id must be 16 lowercase hex characters", toolGetEvidence)
+	}
+	return nil
 }
 
 // evidenceFragment always holds valid JSON. An oversized node is described by

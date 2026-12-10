@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/tanrikuluozlem/burn/internal/plan"
@@ -347,38 +350,138 @@ func transient(err error) bool {
 
 // decodeArgs validates into the tool's own type, then re-encodes so equivalent
 // arguments share one progress key.
+//
+// The key scan reads the original bytes; by the time the decoder is done it
+// has folded case, dropped repeated keys and turned null into a zero value.
 func decodeArgs(call ToolCall) (any, []byte, error) {
-	var arg any
-	switch call.Name {
-	case toolAnalyze:
-		arg = &AnalyzeInput{}
-	case toolSpot:
-		arg = &SpotInput{}
-	case toolReconcile:
-		arg = &ReconcileInput{}
-	case toolListWorkloads:
-		arg = &workloadQuery{}
-	case toolGetEvidence:
-		arg = &evidenceQuery{}
-	default:
+	arg := argFor(call.Name)
+	schema, ok := schemaFor(call.Name)
+	if arg == nil || !ok {
 		return nil, nil, fmt.Errorf("unknown tool %q", call.Name)
 	}
 
-	raw := call.Args
+	raw := bytes.TrimSpace(call.Args)
 	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
+		raw = []byte("{}")
 	}
+	if raw[0] != '{' {
+		return nil, nil, fmt.Errorf("%s: arguments must be a JSON object", call.Name)
+	}
+	if err := scanKeys(call.Name, raw, schema.Properties); err != nil {
+		return nil, nil, err
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(arg); err != nil {
-		return nil, nil, fmt.Errorf("arguments: %w", err)
+		return nil, nil, decodeError(call.Name, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, fmt.Errorf("%s: arguments must hold one JSON object", call.Name)
+	}
+	if err := arg.validate(); err != nil {
+		return nil, nil, err
 	}
 
 	canonical, err := json.Marshal(arg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("arguments: %w", err)
+		return nil, nil, fmt.Errorf("%s: arguments cannot be encoded", call.Name)
 	}
 	return arg, canonical, nil
+}
+
+func argFor(tool string) validator {
+	switch tool {
+	case toolAnalyze:
+		return &AnalyzeInput{}
+	case toolSpot:
+		return &SpotInput{}
+	case toolReconcile:
+		return &ReconcileInput{}
+	case toolListWorkloads:
+		return &workloadQuery{}
+	case toolGetEvidence:
+		return &evidenceQuery{}
+	}
+	return nil
+}
+
+// Token returns decoded key names, so an escaped spelling of a field is the
+// field. The first key that breaks a rule wins.
+func scanKeys(tool string, raw []byte, props map[string]Property) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return malformed(tool)
+	}
+
+	seen := make(map[string]bool, len(props))
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return malformed(tool)
+		}
+		key, _ := tok.(string)
+		if _, allowed := props[key]; !allowed {
+			return fmt.Errorf("%s: unknown field, expected one of %s", tool, fieldNames(props))
+		}
+		if seen[key] {
+			return fmt.Errorf("%s: field %q appears more than once", tool, key)
+		}
+		seen[key] = true
+
+		value, err := dec.Token()
+		if err != nil {
+			return malformed(tool)
+		}
+		if value == nil {
+			return fmt.Errorf("%s: field %q is null, omit it to use the default", tool, key)
+		}
+		// Nested values are refused by the typed decode; skip to stay aligned.
+		if _, nested := value.(json.Delim); nested {
+			if err := skipValue(dec); err != nil {
+				return malformed(tool)
+			}
+		}
+	}
+	return nil
+}
+
+func skipValue(dec *json.Decoder) error {
+	for depth := 1; depth > 0; {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+	}
+	return nil
+}
+
+// decodeError hides the decoder's own text, which quotes the offending value.
+func decodeError(tool string, err error) error {
+	var typed *json.UnmarshalTypeError
+	if errors.As(err, &typed) && typed.Field != "" {
+		return fmt.Errorf("%s: field %q must be a %s", tool, typed.Field, typed.Type)
+	}
+	return malformed(tool)
+}
+
+func malformed(tool string) error {
+	return fmt.Errorf("%s: arguments are not a valid JSON object", tool)
+}
+
+func fieldNames(props map[string]Property) string {
+	names := make([]string, 0, len(props))
+	for name := range props {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
 }
 
 func progressKey(name string, canonical []byte) string {

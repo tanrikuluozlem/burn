@@ -744,3 +744,221 @@ func TestRunAdaptsToEvidenceWithoutCandidate(t *testing.T) {
 		t.Errorf("last choice = %q, want decline", got)
 	}
 }
+
+func decodeFor(tool, args string) (any, []byte, error) {
+	return decodeArgs(ToolCall{Name: tool, Args: json.RawMessage(args)})
+}
+
+func rejects(t *testing.T, tool, args, names string) error {
+	t.Helper()
+	_, _, err := decodeFor(tool, args)
+	if err == nil {
+		t.Errorf("%s %s: expected rejection", tool, args)
+		return nil
+	}
+	if names != "" && !strings.Contains(err.Error(), names) {
+		t.Errorf("%s %s: error should name %q, got %v", tool, args, names, err)
+	}
+	if !strings.HasPrefix(err.Error(), tool+":") {
+		t.Errorf("%s %s: error should name the tool, got %v", tool, args, err)
+	}
+	return err
+}
+
+func TestDecodeArgsAcceptsExistingValidInput(t *testing.T) {
+	tests := []struct{ tool, args string }{
+		{toolAnalyze, ``},
+		{toolAnalyze, `{}`},
+		{toolAnalyze, `{"period":"7d"}`},
+		{toolAnalyze, `{"period":"07d"}`},
+		{toolAnalyze, `{"namespace":"prod","period":"30d"}`},
+		{toolAnalyze, `{"namespace":""}`},
+		{toolSpot, `{"period":"1h"}`},
+		{toolReconcile, `{}`},
+		{toolReconcile, `{"provider":"aws"}`},
+		{toolReconcile, `{"provider":"azure","days":30}`},
+		{toolReconcile, `{"days":0}`},
+		{toolReconcile, `{"provider":""}`},
+		{toolListWorkloads, `{}`},
+		{toolListWorkloads, `{"namespace":"prod","kind":"Deployment","name":"api"}`},
+		{toolListWorkloads, `{"kind":"SomeCustomKind"}`},
+		{toolListWorkloads, `{"offset":0,"limit":0}`},
+		{toolListWorkloads, `{"offset":10,"limit":25}`},
+		{toolGetEvidence, `{"evidence_id":"aff32ab449774efe"}`},
+		{toolGetEvidence, `{"evidence_id":"aff32ab449774efe","path":"workloads.0.kind"}`},
+	}
+
+	for _, tt := range tests {
+		if _, _, err := decodeFor(tt.tool, tt.args); err != nil {
+			t.Errorf("%s %s: unexpected rejection %v", tt.tool, tt.args, err)
+		}
+	}
+}
+
+func TestDecodeArgsRequiresAJSONObject(t *testing.T) {
+	for _, args := range []string{`null`, `[]`, `"7d"`, `7`, `true`, `[{"period":"7d"}]`} {
+		rejects(t, toolAnalyze, args, "JSON object")
+	}
+}
+
+// The decoder matches names case-insensitively, so exactness is enforced earlier.
+func TestDecodeArgsRequiresCanonicalFieldNames(t *testing.T) {
+	for _, args := range []string{
+		`{"Period":"7d"}`, `{"PERIOD":"7d"}`, `{"pErIoD":"7d"}`, `{"Namespace":"prod"}`,
+	} {
+		rejects(t, toolAnalyze, args, "unknown field")
+	}
+	rejects(t, toolReconcile, `{"Days":7}`, "unknown field")
+	rejects(t, toolGetEvidence, `{"Evidence_ID":"aff32ab449774efe"}`, "unknown field")
+}
+
+func TestDecodeArgsRejectsUnknownFieldsWithoutEchoingThem(t *testing.T) {
+	err := rejects(t, toolAnalyze, `{"ZZSENTINELZZ":1}`, "unknown field")
+	if err != nil && strings.Contains(err.Error(), "ZZSENTINELZZ") {
+		t.Errorf("error echoes the submitted field name: %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "namespace, period") {
+		t.Errorf("error should list the accepted fields, got %v", err)
+	}
+}
+
+func TestDecodeArgsRejectsDuplicateKeys(t *testing.T) {
+	rejects(t, toolAnalyze, `{"period":"7d","period":"30d"}`, "more than once")
+	rejects(t, toolReconcile, `{"days":7,"days":30}`, "more than once")
+}
+
+func TestDecodeArgsRejectsEscapedDuplicateKeys(t *testing.T) {
+	escapedSecond := `{"period":"7d","\u0070eriod":"30d"}`
+	escapedFirst := `{"\u0070eriod":"7d","period":"30d"}`
+	escapedCase := `{"\u0050eriod":"7d"}`
+
+	// A plain duplicate would pass these assertions without exercising escapes.
+	for _, args := range []string{escapedSecond, escapedFirst, escapedCase} {
+		if !strings.Contains(args, `\u00`) {
+			t.Fatalf("fixture lost its JSON escape: %s", args)
+		}
+	}
+
+	rejects(t, toolAnalyze, escapedSecond, "more than once")
+	rejects(t, toolAnalyze, escapedFirst, "more than once")
+	rejects(t, toolAnalyze, escapedCase, "unknown field")
+}
+
+func TestDecodeArgsRejectsExplicitNulls(t *testing.T) {
+	rejects(t, toolAnalyze, `{"period":null}`, "null")
+	rejects(t, toolAnalyze, `{"namespace":null}`, "null")
+	rejects(t, toolReconcile, `{"days":null}`, "null")
+	rejects(t, toolReconcile, `{"provider":null}`, "null")
+	rejects(t, toolListWorkloads, `{"offset":null}`, "null")
+	rejects(t, toolGetEvidence, `{"evidence_id":null}`, "null")
+}
+
+func TestDecodeArgsRejectsTrailingData(t *testing.T) {
+	rejects(t, toolAnalyze, `{"period":"7d"} {"period":"30d"}`, "one JSON object")
+	rejects(t, toolAnalyze, `{"period":"7d"} xyz`, "one JSON object")
+	rejects(t, toolAnalyze, `{"period":"7d"} 7`, "one JSON object")
+	rejects(t, toolAnalyze, `{} []`, "one JSON object")
+}
+
+func TestDecodeArgsRejectsWrongTypesWithoutEchoingValues(t *testing.T) {
+	err := rejects(t, toolReconcile, `{"days":"ZZSENTINELZZ"}`, "days")
+	if err != nil && strings.Contains(err.Error(), "ZZSENTINELZZ") {
+		t.Errorf("error echoes the submitted value: %v", err)
+	}
+
+	overflow := rejects(t, toolReconcile, `{"days":99999999999999999999}`, "days")
+	if overflow != nil && strings.Contains(overflow.Error(), "99999999999999999999") {
+		t.Errorf("error echoes the submitted value: %v", overflow)
+	}
+
+	rejects(t, toolReconcile, `{"days":7.5}`, "days")
+	rejects(t, toolAnalyze, `{"period":7}`, "period")
+}
+
+func TestDecodeArgsRejectsNestedStructures(t *testing.T) {
+	rejects(t, toolAnalyze, `{"period":{"value":"7d"}}`, "period")
+	rejects(t, toolAnalyze, `{"period":["7d"]}`, "period")
+	rejects(t, toolAnalyze, `{"period":{"a":{"b":[1,2]}},"namespace":"prod"}`, "period")
+}
+
+func TestDecodeArgsErrorPrecedenceIsDeterministic(t *testing.T) {
+	tests := []struct{ args, names string }{
+		{`{"Period":"7d","period":"30d"}`, "unknown field"},
+		{`{"period":"7d","Period":"30d"}`, "unknown field"},
+		{`{"period":null,"period":"7d"}`, "null"},
+		{`{"period":"7d","period":"30d"}`, "more than once"},
+		{`{"ZZSENTINELZZ":1,"period":"7d","period":"30d"}`, "unknown field"},
+		{`{"period":"0d","namespace":"NOT_A_NS!"}`, "namespace"},
+	}
+
+	for _, tt := range tests {
+		for range 20 {
+			err := rejects(t, toolAnalyze, tt.args, tt.names)
+			if err == nil {
+				break
+			}
+		}
+	}
+}
+
+func TestSemanticErrorsFollowDeclaredFieldOrder(t *testing.T) {
+	first := rejects(t, toolReconcile, `{"provider":"gcp","days":-1}`, "provider")
+	second := rejects(t, toolReconcile, `{"days":-1,"provider":"gcp"}`, "provider")
+	if first != nil && second != nil && first.Error() != second.Error() {
+		t.Errorf("key order changed the error: %v then %v", first, second)
+	}
+}
+
+func TestDecodeArgsEnforcesSemanticRules(t *testing.T) {
+	rejects(t, toolAnalyze, `{"period":"0d"}`, "period")
+	rejects(t, toolAnalyze, `{"period":"00d"}`, "period")
+	rejects(t, toolAnalyze, `{"period":"10000d"}`, "period")
+	rejects(t, toolAnalyze, `{"period":"7x"}`, "period")
+	rejects(t, toolAnalyze, `{"namespace":"NOT_A_NS!"}`, "namespace")
+	rejects(t, toolAnalyze, `{"namespace":"`+strings.Repeat("a", 64)+`"}`, "namespace")
+	rejects(t, toolReconcile, `{"provider":"gcp"}`, "provider")
+	rejects(t, toolReconcile, `{"provider":"Azure"}`, "provider")
+	rejects(t, toolReconcile, `{"days":-1}`, "days")
+	rejects(t, toolReconcile, `{"days":366}`, "days")
+	rejects(t, toolListWorkloads, `{"offset":-1}`, "offset")
+	rejects(t, toolListWorkloads, `{"limit":26}`, "limit")
+	rejects(t, toolListWorkloads, `{"limit":-1}`, "limit")
+	rejects(t, toolGetEvidence, `{"path":"a.b"}`, "evidence_id")
+	rejects(t, toolGetEvidence, `{"evidence_id":"AFF32AB449774EFE"}`, "evidence_id")
+}
+
+func TestEvidenceIDRuleMatchesGeneratedIDs(t *testing.T) {
+	rec := workloadRecord(t, overProvisionedPod("prod", "api-1", "Deployment", "api"))
+	for _, id := range []string{rec.ID, plan.EvidenceID("x", nil), plan.EvidenceID(plan.WorkloadsTool, []byte(`{}`))} {
+		if err := (&evidenceQuery{EvidenceID: id}).validate(); err != nil {
+			t.Errorf("generated id %q rejected: %v", id, err)
+		}
+	}
+}
+
+func TestCanonicalArgumentsKeepOmittedAndZeroEquivalent(t *testing.T) {
+	tests := [][2]string{
+		{`{}`, `{"days":0}`},
+		{`{}`, `{"provider":""}`},
+		{`{"provider":"aws"}`, `{"provider":"aws","days":0}`},
+	}
+
+	for _, pair := range tests {
+		_, a, errA := decodeFor(toolReconcile, pair[0])
+		_, b, errB := decodeFor(toolReconcile, pair[1])
+		if errA != nil || errB != nil {
+			t.Fatalf("%v: unexpected rejection %v %v", pair, errA, errB)
+		}
+		if progressKey(toolReconcile, a) != progressKey(toolReconcile, b) {
+			t.Errorf("%s and %s produced different progress keys", pair[0], pair[1])
+		}
+	}
+}
+
+func TestCanonicalArgumentsSeparateDifferentCalls(t *testing.T) {
+	_, a, _ := decodeFor(toolReconcile, `{"days":7}`)
+	_, b, _ := decodeFor(toolReconcile, `{"days":30}`)
+	if progressKey(toolReconcile, a) == progressKey(toolReconcile, b) {
+		t.Error("different arguments share one progress key")
+	}
+}

@@ -68,6 +68,7 @@ const (
 	TerminatedWallClock   Termination = "wall_clock"
 	TerminatedNoProgress  Termination = "no_progress"
 	TerminatedCancelled   Termination = "cancelled"
+	TerminatedProtocol    Termination = "protocol"
 )
 
 // StepRecord is the operational log. It never feeds plan.Validate, so a tool
@@ -128,7 +129,7 @@ func (r *Runner) Run(ctx context.Context, goal string) (Result, error) {
 	st := &run{
 		res:         Result{Termination: TerminatedStepBudget},
 		ledger:      newLedger(),
-		msgs:        []Message{{Role: "user", Content: goal}},
+		msgs:        []Message{userMessage(textBlock(goal))},
 		seen:        make(map[string]bool),
 		unavailable: make(map[string]bool),
 		started:     time.Now(),
@@ -187,103 +188,287 @@ func (r *Runner) loop(ctx context.Context, st *run) error {
 		st.res.Spent.InputTokens += resp.Usage.InputTokens
 		st.res.Spent.OutputTokens += resp.Usage.OutputTokens
 
-		if err := resp.Decision.Validate(); err != nil {
+		// A stop reason that ends the run does so before dispatch: a truncated
+		// turn can hold a half-written tool call.
+		if term, fatal, done := terminalStop(resp.StopReason); done {
+			if fatal != nil {
+				st.record(StepRecord{Op: st.res.Spent.Steps, Error: fatal.Error()})
+				st.res.Termination = TerminatedProtocol
+				return fatal
+			}
+			st.record(StepRecord{Op: st.res.Spent.Steps, Kind: string(resp.StopReason)})
+			st.res.Termination = term
+			return nil
+		}
+
+		// A turn Burn cannot record or replay ends the run: it must not enter
+		// history, and continuing would send it again.
+		if err := checkStructure(resp); err != nil {
 			st.record(StepRecord{Op: st.res.Spent.Steps, Error: err.Error()})
-			st.reply("rejected: " + err.Error())
+			st.res.Termination = TerminatedProtocol
+			return err
+		}
+
+		st.msgs = append(st.msgs, resp.Assistant)
+
+		if err := checkSemantics(resp.Assistant); err != nil {
+			st.record(StepRecord{Op: st.res.Spent.Steps, Error: err.Error()})
+			st.rejectCalls(resp.Assistant, err)
 			continue
 		}
-		st.record(StepRecord{Op: st.res.Spent.Steps, Kind: string(resp.Decision.Kind)})
 
-		switch resp.Decision.Kind {
-		case DecisionDecline:
-			st.res.Termination = TerminatedDeclined
-			st.reply(resp.Decision.Reason)
-			return nil
+		calls := resp.Assistant.calls()
+		if len(calls) == 0 {
+			st.record(StepRecord{Op: st.res.Spent.Steps, Kind: string(resp.StopReason)})
+			st.reply("call a tool, or finish with " + toolSubmitPlan + " or " + toolDecline)
+			continue
+		}
 
-		case DecisionPlan:
-			// A plan is accepted only inside the deadline.
-			if done, t := expired(ctx); done {
-				st.res.Termination = t
+		if terminalTool(calls[0].Name) {
+			stop, err := r.finish(ctx, st, calls[0])
+			if err != nil {
+				return err
+			}
+			if stop {
 				return nil
 			}
-			if err := plan.Validate(resp.Decision.Plan, st.ledger.Records()); err != nil {
-				st.record(StepRecord{Op: st.res.Spent.Steps, Error: err.Error()})
-				st.res.Termination = TerminatedInvalidPlan
-				return nil
-			}
-			st.res.Plan = resp.Decision.Plan
-			st.res.Termination = TerminatedPlan
-			return nil
+			continue
+		}
 
-		case DecisionTools:
-			for _, call := range resp.Decision.ToolCalls {
-				stop, err := r.invoke(ctx, st, call)
-				if err != nil {
-					return err
-				}
-				if stop {
-					return nil
-				}
-			}
+		stop, err := r.dispatch(ctx, st, calls)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
 		}
 	}
 }
 
-// invoke runs one tool call and reports whether the run must stop.
-func (r *Runner) invoke(ctx context.Context, st *run, call ToolCall) (bool, error) {
+// dispatch answers a turn's calls in one user message. An early stop ends the
+// run, so no later request is built from the partial sequence and no result is
+// invented for a call that never ran.
+func (r *Runner) dispatch(ctx context.Context, st *run, calls []*ToolCall) (bool, error) {
+	results := make([]Block, 0, len(calls))
+	for _, call := range calls {
+		result, stop, err := r.invoke(ctx, st, *call)
+		if result != nil {
+			results = append(results, *result)
+		}
+		if err != nil {
+			st.answer(results)
+			return true, err
+		}
+		if stop {
+			st.answer(results)
+			return true, nil
+		}
+	}
+	st.answer(results)
+	return false, nil
+}
+
+// finish handles a terminal call. Malformed arguments are recoverable like any
+// other tool's; a plan that fails validation is not.
+func (r *Runner) finish(ctx context.Context, st *run, call *ToolCall) (bool, error) {
+	arg, _, err := decodeArgs(*call)
+	if err != nil {
+		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
+		st.answer([]Block{resultBlock(call.ID, err.Error(), true)})
+		return false, nil
+	}
+
+	switch in := arg.(type) {
+	case *declineInput:
+		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolDecline})
+		st.res.Termination = TerminatedDeclined
+		return true, nil
+
+	case *submitPlanInput:
+		// A plan is accepted only inside the deadline.
+		if done, t := expired(ctx); done {
+			st.res.Termination = t
+			return true, nil
+		}
+		if err := plan.Validate(in.Plan, st.ledger.Records()); err != nil {
+			st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolSubmitPlan, Error: err.Error()})
+			st.res.Termination = TerminatedInvalidPlan
+			return true, nil
+		}
+		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolSubmitPlan})
+		st.res.Plan = in.Plan
+		st.res.Termination = TerminatedPlan
+		return true, nil
+	}
+	return true, fmt.Errorf("tool %q is not terminal", call.Name)
+}
+
+// ErrProtocol reports a turn Burn can neither record nor replay.
+var ErrProtocol = errors.New("model protocol error")
+
+func protocolErr(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrProtocol, fmt.Sprintf(format, args...))
+}
+
+// checkStructure completes before any tool name is read, so a semantic fault on
+// an early call cannot hide a structural one later. It names no model content.
+func checkStructure(resp Response) error {
+	turn := resp.Assistant
+	if turn.Role != RoleAssistant {
+		return protocolErr("a model turn must have the %s role", RoleAssistant)
+	}
+	if len(turn.Blocks) == 0 {
+		return protocolErr("a model turn carries no content")
+	}
+
+	for _, b := range turn.Blocks {
+		switch b.Kind {
+		case BlockText:
+			if b.Call != nil || b.Result != nil {
+				return protocolErr("a text block carries another payload")
+			}
+		case BlockToolCall:
+			if b.Call == nil {
+				return protocolErr("a tool call block carries no call")
+			}
+			if b.Text != "" || b.Result != nil {
+				return protocolErr("a tool call block carries another payload")
+			}
+		default:
+			// The kind is provider-supplied, so it is not repeated back.
+			return protocolErr("a model turn carries an unsupported block")
+		}
+	}
+
+	calls := turn.calls()
+	seen := make(map[string]bool, len(calls))
+	for _, c := range calls {
+		if c.ID == "" {
+			return protocolErr("a tool call carries no id")
+		}
+		if seen[c.ID] {
+			return protocolErr("two tool calls share one id")
+		}
+		seen[c.ID] = true
+		if !replayable(c.Args) {
+			return protocolErr("tool call arguments are not a JSON object")
+		}
+	}
+
+	if resp.StopReason == StopToolUse && len(calls) == 0 {
+		return protocolErr("stop reason %q with no tool call", StopToolUse)
+	}
+	if resp.StopReason != StopToolUse && len(calls) > 0 {
+		return protocolErr("a tool call arrived under a stop reason that does not request one")
+	}
+	return nil
+}
+
+// The Messages API types tool_use input as a required object, so a valid array,
+// string or number is no more replayable than malformed bytes, whatever the SDK
+// marshals. This is the provider boundary; decodeArgs keeps its own defaults.
+func replayable(args json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(args)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
+}
+
+// Faults the model can correct: the turn is kept and answered, not ended.
+func checkSemantics(turn Message) error {
+	calls := turn.calls()
+	for _, c := range calls {
+		if !knownTool(c.Name) {
+			// This reaches the model, so the name it supplied stays out.
+			return fmt.Errorf("unknown tool, expected one of %s", toolNames())
+		}
+	}
+	for _, c := range calls {
+		if terminalTool(c.Name) && len(calls) > 1 {
+			return fmt.Errorf("%s must be the only call in its turn", c.Name)
+		}
+	}
+	return nil
+}
+
+// terminalStop reports the stop reasons the loop never dispatches from.
+func terminalStop(reason StopReason) (Termination, error, bool) {
+	switch reason {
+	case StopToolUse, StopEndTurn, StopSequence:
+		return "", nil, false
+	case StopMaxTokens, StopContextWindow:
+		return TerminatedTokenBudget, nil, true
+	case StopRefusal:
+		return TerminatedDeclined, nil, true
+	case StopPauseTurn:
+		return "", protocolErr("stop reason %s needs a resumption path Burn does not have", StopPauseTurn), true
+	}
+	// The value is provider-supplied, so it is not repeated back.
+	return "", protocolErr("unsupported stop reason"), true
+}
+
+// A nil result means the call never ran and the run is ending.
+func (r *Runner) invoke(ctx context.Context, st *run, call ToolCall) (*Block, bool, error) {
 	if !r.charge(st) {
 		st.res.Termination = TerminatedStepBudget
-		return true, nil
+		return nil, true, nil
 	}
 	st.res.Spent.ToolCalls++
 
 	arg, canonical, err := decodeArgs(call)
 	if err != nil {
 		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
-		st.reply(call.Name + " rejected: " + err.Error())
-		return false, nil
+		return failed(call, err), false, nil
 	}
 
 	// Repeats are caught before the tool runs.
 	key := progressKey(call.Name, canonical)
 	if st.seen[key] {
 		st.res.Termination = TerminatedNoProgress
-		return true, nil
+		return nil, true, nil
 	}
 	if st.unavailable[call.Name] {
-		st.reply(call.Name + " is unavailable in this run")
-		return false, nil
+		return failed(call, fmt.Errorf("%s is unavailable in this run", call.Name)), false, nil
 	}
 
-	if local, handled := r.readLedger(st, call.Name, arg); handled {
+	if payload, readErr, handled := r.readLedger(st, call.Name, arg); handled {
 		st.seen[key] = true
-		st.reply(local)
-		return false, nil
+		if readErr != nil {
+			st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: readErr.Error()})
+			return failed(call, readErr), false, nil
+		}
+		return ok(call, payload), false, nil
 	}
 
 	records, err := r.collect(ctx, st, call.Name, arg)
 	if err != nil {
 		if done, t := expired(ctx); done {
 			st.res.Termination = t
-			return true, nil
+			return nil, true, nil
 		}
 		if errors.Is(err, ErrUnavailable) {
 			st.unavailable[call.Name] = true
 		}
 		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
-		st.reply(call.Name + " failed: " + err.Error())
-		return false, nil
+		return failed(call, err), false, nil
 	}
 
 	for _, rec := range records {
 		if err := st.ledger.Append(rec); err != nil {
 			st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
-			return false, fmt.Errorf("ledger: %w", err)
+			return nil, false, fmt.Errorf("ledger: %w", err)
 		}
 	}
 	st.seen[key] = true
-	st.reply(collected(call.Name, records))
-	return false, nil
+	return ok(call, collected(call.Name, records)), false, nil
+}
+
+func ok(call ToolCall, content string) *Block {
+	b := resultBlock(call.ID, content, false)
+	return &b
+}
+
+func failed(call ToolCall, err error) *Block {
+	b := resultBlock(call.ID, err.Error(), true)
+	return &b
 }
 
 // collect calls a cluster tool, retrying only transient failures.
@@ -314,27 +499,31 @@ func (r *Runner) collect(ctx context.Context, st *run, name string, arg any) ([]
 	}
 }
 
-func (r *Runner) readLedger(st *run, name string, arg any) (string, bool) {
+// The last value reports whether this tool reads the ledger at all. A read that
+// failed is a failed result, not a successful one carrying an error string.
+func (r *Runner) readLedger(st *run, name string, arg any) (string, error, bool) {
 	switch name {
 	case toolListWorkloads:
 		page, err := st.ledger.ListWorkloads(*arg.(*workloadQuery))
-		return encode(err, page), true
+		payload, err := encode(err, page)
+		return payload, err, true
 	case toolGetEvidence:
 		frag, err := st.ledger.GetEvidence(*arg.(*evidenceQuery))
-		return encode(err, frag), true
+		payload, err := encode(err, frag)
+		return payload, err, true
 	}
-	return "", false
+	return "", nil, false
 }
 
-func encode(err error, v any) string {
+func encode(err error, v any) (string, error) {
 	if err != nil {
-		return "error: " + err.Error()
+		return "", err
 	}
 	out, err := json.Marshal(v)
 	if err != nil {
-		return "error: " + err.Error()
+		return "", err
 	}
-	return string(out)
+	return string(out), nil
 }
 
 // Only timeout errors are retryable.
@@ -402,10 +591,15 @@ func argFor(tool string) validator {
 		return &workloadQuery{}
 	case toolGetEvidence:
 		return &evidenceQuery{}
+	case toolSubmitPlan:
+		return &submitPlanInput{}
+	case toolDecline:
+		return &declineInput{}
 	}
 	return nil
 }
 
+// scanKeys walks the argument object against the schema that describes it.
 // Token returns decoded key names, so an escaped spelling of a field is the
 // field. The first key that breaks a rule wins.
 func scanKeys(tool string, raw []byte, props map[string]Property) error {
@@ -413,7 +607,12 @@ func scanKeys(tool string, raw []byte, props map[string]Property) error {
 	if _, err := dec.Token(); err != nil {
 		return malformed(tool)
 	}
+	return scanObject(tool, dec, props, tool, true)
+}
 
+// scanObject checks one object's keys. Only the argument object itself refuses
+// an explicit null: deeper down, null is how a plan says a value is absent.
+func scanObject(tool string, dec *json.Decoder, props map[string]Property, path string, top bool) error {
 	seen := make(map[string]bool, len(props))
 	for dec.More() {
 		tok, err := dec.Token()
@@ -421,11 +620,12 @@ func scanKeys(tool string, raw []byte, props map[string]Property) error {
 			return malformed(tool)
 		}
 		key, _ := tok.(string)
-		if _, allowed := props[key]; !allowed {
-			return fmt.Errorf("%s: unknown field, expected one of %s", tool, fieldNames(props))
+		prop, allowed := props[key]
+		if !allowed {
+			return fmt.Errorf("%s: unknown field in %s, expected one of %s", tool, path, fieldNames(props))
 		}
 		if seen[key] {
-			return fmt.Errorf("%s: field %q appears more than once", tool, key)
+			return fmt.Errorf("%s: field %q appears more than once in %s", tool, key, path)
 		}
 		seen[key] = true
 
@@ -434,13 +634,53 @@ func scanKeys(tool string, raw []byte, props map[string]Property) error {
 			return malformed(tool)
 		}
 		if value == nil {
-			return fmt.Errorf("%s: field %q is null, omit it to use the default", tool, key)
+			if top {
+				return fmt.Errorf("%s: field %q is null, omit it to use the default", tool, key)
+			}
+			continue
 		}
-		// Nested values are refused by the typed decode; skip to stay aligned.
-		if _, nested := value.(json.Delim); nested {
-			if err := skipValue(dec); err != nil {
+		if open, nested := value.(json.Delim); nested {
+			if err := scanNested(tool, dec, prop, open, path+"."+key); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return malformed(tool)
+	}
+	return nil
+}
+
+// Descends only where the schema describes the shape; the rest is left to the
+// typed decode, which knows what the field should have been.
+func scanNested(tool string, dec *json.Decoder, prop Property, open json.Delim, path string) error {
+	switch open {
+	case '{':
+		if len(prop.Properties) == 0 {
+			return skipValue(dec)
+		}
+		return scanObject(tool, dec, prop.Properties, path, false)
+
+	case '[':
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
 				return malformed(tool)
 			}
+			item, nested := tok.(json.Delim)
+			if !nested {
+				continue
+			}
+			var element Property
+			if prop.Items != nil {
+				element = *prop.Items
+			}
+			if err := scanNested(tool, dec, element, item, path+"[]"); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return malformed(tool)
 		}
 	}
 	return nil
@@ -524,5 +764,27 @@ func (r *Runner) charge(st *run) bool {
 func (st *run) record(s StepRecord) { st.res.Steps = append(st.res.Steps, s) }
 
 func (st *run) reply(content string) {
-	st.msgs = append(st.msgs, Message{Role: "user", Content: content})
+	st.msgs = append(st.msgs, userMessage(textBlock(content)))
+}
+
+// answer closes an assistant turn with one user message holding its results.
+func (st *run) answer(results []Block) {
+	if len(results) > 0 {
+		st.msgs = append(st.msgs, userMessage(results...))
+	}
+}
+
+// A rejected turn still owes one result per call, or the next request carries
+// tool calls nothing answered.
+func (st *run) rejectCalls(turn Message, err error) {
+	calls := turn.calls()
+	if len(calls) == 0 {
+		st.reply("rejected: " + err.Error())
+		return
+	}
+	blocks := make([]Block, 0, len(calls))
+	for _, c := range calls {
+		blocks = append(blocks, resultBlock(c.ID, err.Error(), true))
+	}
+	st.msgs = append(st.msgs, userMessage(blocks...))
 }

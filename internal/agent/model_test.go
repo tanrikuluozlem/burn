@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -11,40 +12,136 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/tanrikuluozlem/burn/internal/collector"
-	"github.com/tanrikuluozlem/burn/internal/plan"
 )
 
-func TestDecisionValidate(t *testing.T) {
-	call := ToolCall{Name: toolAnalyze, Args: json.RawMessage(`{}`)}
+func toolTurn(stop StopReason, blocks ...Block) Response {
+	return Response{Assistant: Message{Role: RoleAssistant, Blocks: blocks}, StopReason: stop}
+}
 
+func argBlock(id, args string) Block {
+	return Block{Kind: BlockToolCall, Call: &ToolCall{ID: id, Name: toolAnalyze, Args: json.RawMessage(args)}}
+}
+
+func toolCallBlock(id, name string) Block {
+	return Block{Kind: BlockToolCall, Call: &ToolCall{ID: id, Name: name, Args: json.RawMessage(`{}`)}}
+}
+
+func TestCheckStructure(t *testing.T) {
 	tests := []struct {
 		name     string
-		decision Decision
+		response Response
 		wantErr  string
 	}{
-		{"tools", Decision{Kind: DecisionTools, ToolCalls: []ToolCall{call}}, ""},
-		{"plan", Decision{Kind: DecisionPlan, Plan: &plan.Plan{}}, ""},
-		{"decline", Decision{Kind: DecisionDecline, Reason: "no usable evidence"}, ""},
+		{"one call", toolTurn(StopToolUse, toolCallBlock("a", toolAnalyze)), ""},
+		{"several calls", toolTurn(StopToolUse,
+			toolCallBlock("a", toolAnalyze), toolCallBlock("b", toolSpot), toolCallBlock("c", toolListWorkloads)), ""},
+		{"text beside calls", toolTurn(StopToolUse,
+			Block{Kind: BlockText, Text: "checking prod first"}, toolCallBlock("a", toolAnalyze)), ""},
+		{"text only", toolTurn(StopEndTurn, Block{Kind: BlockText, Text: "nothing to do"}), ""},
+		{"terminal alone", toolTurn(StopToolUse, toolCallBlock("a", toolSubmitPlan)), ""},
+		{"unknown tool is not structural", toolTurn(StopToolUse, toolCallBlock("a", "kubectl")), ""},
+		{"mixed terminal is not structural", toolTurn(StopToolUse,
+			toolCallBlock("a", toolAnalyze), toolCallBlock("b", toolSubmitPlan)), ""},
 
-		{"unknown kind", Decision{Kind: "think"}, "unknown decision"},
-		{"empty kind", Decision{}, "unknown decision"},
-		{"tools without calls", Decision{Kind: DecisionTools}, "no tool calls"},
-		{"plan without plan", Decision{Kind: DecisionPlan}, "no plan"},
-		{"decline without reason", Decision{Kind: DecisionDecline}, "no reason"},
-		{
-			"tool not on the allowlist",
-			Decision{Kind: DecisionTools, ToolCalls: []ToolCall{{Name: "kubectl"}}},
-			"unknown tool",
-		},
-		{
-			"two payloads",
-			Decision{Kind: DecisionPlan, Plan: &plan.Plan{}, ToolCalls: []ToolCall{call}},
-			"carries 2 payloads",
-		},
+		{"wrong role", Response{
+			Assistant:  Message{Role: RoleUser, Blocks: []Block{toolCallBlock("a", toolAnalyze)}},
+			StopReason: StopToolUse,
+		}, "assistant role"},
+		{"missing role", Response{
+			Assistant:  Message{Blocks: []Block{toolCallBlock("a", toolAnalyze)}},
+			StopReason: StopToolUse,
+		}, "assistant role"},
+		{"empty content", toolTurn(StopToolUse), "no content"},
+		{"empty id", toolTurn(StopToolUse, toolCallBlock("", toolAnalyze)), "no id"},
+		{"duplicate id", toolTurn(StopToolUse,
+			toolCallBlock("a", toolAnalyze), toolCallBlock("a", toolSpot)), "share one id"},
+		{"result block in a model turn", toolTurn(StopToolUse,
+			Block{Kind: BlockToolResult, Result: &ToolResult{CallID: "a"}}), "unsupported block"},
+		{"call block with no call", toolTurn(StopToolUse, Block{Kind: BlockToolCall}), "carries no call"},
+		{"text block carrying a call", toolTurn(StopToolUse,
+			Block{Kind: BlockText, Text: "hi", Call: &ToolCall{ID: "ghost", Name: toolAnalyze}}), "another payload"},
+		{"call block carrying a result", toolTurn(StopToolUse,
+			Block{Kind: BlockToolCall, Call: &ToolCall{ID: "a", Name: toolAnalyze, Args: json.RawMessage(`{}`)},
+				Result: &ToolResult{CallID: "a"}}, toolCallBlock("b", toolSpot)),
+			"another payload"},
+		{"call block carrying text", toolTurn(StopToolUse,
+			Block{Kind: BlockToolCall, Text: "about to look", Call: &ToolCall{ID: "a", Name: toolAnalyze,
+				Args: json.RawMessage(`{}`)}}),
+			"another payload"},
+		{"unsupported block kind", toolTurn(StopToolUse, Block{Kind: "thinking", Text: "secret"}), "unsupported block"},
+		{"tool_use with no call", toolTurn(StopToolUse, Block{Kind: BlockText, Text: "hi"}), "no tool call"},
+		{"end_turn with a call", toolTurn(StopEndTurn, toolCallBlock("a", toolAnalyze)), "does not request one"},
+
+		{"malformed arguments", toolTurn(StopToolUse, argBlock("a", `{not json`)), "not a JSON object"},
+		{"empty arguments", toolTurn(StopToolUse, argBlock("a", ``)), "not a JSON object"},
+		{"nil arguments", toolTurn(StopToolUse,
+			Block{Kind: BlockToolCall, Call: &ToolCall{ID: "a", Name: toolAnalyze}}), "not a JSON object"},
+		{"whitespace arguments", toolTurn(StopToolUse, argBlock("a", "   ")), "not a JSON object"},
+		{"trailing arguments", toolTurn(StopToolUse, argBlock("a", `{} {}`)), "not a JSON object"},
+		{"array arguments", toolTurn(StopToolUse, argBlock("a", `[1,2]`)), "not a JSON object"},
+		{"string arguments", toolTurn(StopToolUse, argBlock("a", `"7d"`)), "not a JSON object"},
+		{"number arguments", toolTurn(StopToolUse, argBlock("a", `7`)), "not a JSON object"},
+		{"null arguments", toolTurn(StopToolUse, argBlock("a", `null`)), "not a JSON object"},
+		{"boolean arguments", toolTurn(StopToolUse, argBlock("a", `true`)), "not a JSON object"},
+
+		{"empty object arguments", toolTurn(StopToolUse, argBlock("a", `{}`)), ""},
+		{"padded object arguments", toolTurn(StopToolUse, argBlock("a", "  {\"period\":\"7d\"}  ")), ""},
+		{"schema-invalid object arguments", toolTurn(StopToolUse, argBlock("a", `{"nonsense":1}`)), ""},
 	}
 
 	for _, tt := range tests {
-		err := tt.decision.Validate()
+		err := checkStructure(tt.response)
+		switch {
+		case tt.wantErr == "" && err != nil:
+			t.Errorf("%s: unexpected error %v", tt.name, err)
+		case tt.wantErr != "" && err == nil:
+			t.Errorf("%s: expected an error naming %q", tt.name, tt.wantErr)
+		case tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr):
+			t.Errorf("%s: error %q does not name %q", tt.name, err, tt.wantErr)
+		case tt.wantErr != "" && !errors.Is(err, ErrProtocol):
+			t.Errorf("%s: error does not wrap ErrProtocol: %v", tt.name, err)
+		}
+	}
+}
+
+func TestStructuralFaultsAreNotMaskedBySemanticOnes(t *testing.T) {
+	tests := map[string]Response{
+		"unknown tool then duplicate id": toolTurn(StopToolUse,
+			toolCallBlock("x", "kubectl"), toolCallBlock("x", toolSpot)),
+		"unknown tool then empty id": toolTurn(StopToolUse,
+			toolCallBlock("x", "kubectl"), toolCallBlock("", toolSpot)),
+		"terminal mix then duplicate id": toolTurn(StopToolUse,
+			toolCallBlock("x", toolDecline), toolCallBlock("x", toolAnalyze)),
+		"duplicate id then empty id": toolTurn(StopToolUse,
+			toolCallBlock("x", toolAnalyze), toolCallBlock("x", toolSpot), toolCallBlock("", toolSpot)),
+	}
+
+	for name, resp := range tests {
+		if err := checkStructure(resp); !errors.Is(err, ErrProtocol) {
+			t.Errorf("%s: err = %v, want a structural rejection", name, err)
+		}
+	}
+}
+
+func TestCheckSemantics(t *testing.T) {
+	tests := []struct {
+		name    string
+		turn    Message
+		wantErr string
+	}{
+		{"one call", toolTurn(StopToolUse, toolCallBlock("a", toolAnalyze)).Assistant, ""},
+		{"terminal alone", toolTurn(StopToolUse, toolCallBlock("a", toolSubmitPlan)).Assistant, ""},
+		{"unknown tool", toolTurn(StopToolUse, toolCallBlock("a", "kubectl")).Assistant, "unknown tool"},
+		{"terminal with an investigation tool", toolTurn(StopToolUse,
+			toolCallBlock("a", toolAnalyze), toolCallBlock("b", toolSubmitPlan)).Assistant, "only call"},
+		{"terminal first", toolTurn(StopToolUse,
+			toolCallBlock("a", toolSubmitPlan), toolCallBlock("b", toolAnalyze)).Assistant, "only call"},
+		{"two terminals", toolTurn(StopToolUse,
+			toolCallBlock("a", toolSubmitPlan), toolCallBlock("b", toolDecline)).Assistant, "only call"},
+	}
+
+	for _, tt := range tests {
+		err := checkSemantics(tt.turn)
 		switch {
 		case tt.wantErr == "" && err != nil:
 			t.Errorf("%s: unexpected error %v", tt.name, err)
@@ -56,12 +153,33 @@ func TestDecisionValidate(t *testing.T) {
 	}
 }
 
-func TestDecisionAcceptsSeveralToolCalls(t *testing.T) {
-	d := Decision{Kind: DecisionTools, ToolCalls: []ToolCall{
-		{Name: toolAnalyze}, {Name: toolSpot}, {Name: toolListWorkloads},
-	}}
-	if err := d.Validate(); err != nil {
-		t.Errorf("Validate() error = %v", err)
+func TestTerminalStop(t *testing.T) {
+	tests := map[StopReason]struct {
+		want  Termination
+		fatal bool
+		stops bool
+	}{
+		StopToolUse:           {"", false, false},
+		StopEndTurn:           {"", false, false},
+		StopSequence:          {"", false, false},
+		StopMaxTokens:         {TerminatedTokenBudget, false, true},
+		StopContextWindow:     {TerminatedTokenBudget, false, true},
+		StopRefusal:           {TerminatedDeclined, false, true},
+		StopPauseTurn:         {"", true, true},
+		StopReason("made up"): {"", true, true},
+	}
+
+	for reason, want := range tests {
+		got, err, stops := terminalStop(reason)
+		if stops != want.stops {
+			t.Errorf("%s: stops = %v, want %v", reason, stops, want.stops)
+		}
+		if (err != nil) != want.fatal {
+			t.Errorf("%s: err = %v, want fatal %v", reason, err, want.fatal)
+		}
+		if got != want.want {
+			t.Errorf("%s: termination = %q, want %q", reason, got, want.want)
+		}
 	}
 }
 
@@ -113,23 +231,45 @@ func propertyOf(t *testing.T, tool, field string) Property {
 	return p
 }
 
+var schemaTypes = []string{"string", "integer", "number", "object", "array"}
+
+// Walks nested objects and items so the plan schema is held to the same rules.
+func checkProperty(t *testing.T, path string, p Property) {
+	t.Helper()
+	if !slices.Contains(schemaTypes, p.Type) {
+		t.Errorf("%s has type %q", path, p.Type)
+	}
+	if p.Pattern != "" {
+		if _, err := regexp.Compile(p.Pattern); err != nil {
+			t.Errorf("%s pattern does not compile: %v", path, err)
+		}
+	}
+	for _, field := range p.Required {
+		if _, ok := p.Properties[field]; !ok {
+			t.Errorf("%s requires %q, which it does not declare", path, field)
+		}
+	}
+	if p.Type == "array" && p.Items == nil {
+		t.Errorf("%s is an array with no items", path)
+	}
+	if p.Items != nil {
+		checkProperty(t, path+"[]", *p.Items)
+	}
+	for field, nested := range p.Properties {
+		checkProperty(t, path+"."+field, nested)
+	}
+}
+
 func TestEveryToolAdvertisesASchema(t *testing.T) {
 	for _, s := range toolSpecs() {
 		if len(s.InputSchema.Properties) == 0 {
 			t.Errorf("%s advertises no properties", s.Name)
 		}
 		for field, p := range s.InputSchema.Properties {
-			if p.Type != "string" && p.Type != "integer" {
-				t.Errorf("%s.%s has type %q", s.Name, field, p.Type)
-			}
 			if p.Description == "" {
 				t.Errorf("%s.%s has no description", s.Name, field)
 			}
-			if p.Pattern != "" {
-				if _, err := regexp.Compile(p.Pattern); err != nil {
-					t.Errorf("%s.%s pattern does not compile: %v", s.Name, field, err)
-				}
-			}
+			checkProperty(t, s.Name+"."+field, p)
 		}
 		for _, field := range s.InputSchema.Required {
 			if _, ok := s.InputSchema.Properties[field]; !ok {
@@ -272,28 +412,74 @@ func TestPeriodPatternMatchesTheParsedContract(t *testing.T) {
 	}
 }
 
+// Mirrors the mapping an adapter performs, so the comparisons below are against
+// the advertised contract rather than the marshaller.
+func propertyWire(p Property) map[string]any {
+	entry := map[string]any{}
+	if p.Nullable {
+		entry["type"] = []string{p.Type, "null"}
+	} else {
+		entry["type"] = p.Type
+	}
+	if p.Description != "" {
+		entry["description"] = p.Description
+	}
+	if p.Enum != nil {
+		entry["enum"] = p.Enum
+	}
+	if p.Pattern != "" {
+		entry["pattern"] = p.Pattern
+	}
+	if p.Format != "" {
+		entry["format"] = p.Format
+	}
+	if p.MinLength > 0 {
+		entry["minLength"] = p.MinLength
+	}
+	if p.MaxLength > 0 {
+		entry["maxLength"] = p.MaxLength
+	}
+	if p.Minimum != nil {
+		entry["minimum"] = *p.Minimum
+	}
+	if p.Maximum != nil {
+		entry["maximum"] = *p.Maximum
+	}
+	if p.Items != nil {
+		entry["items"] = propertyWire(*p.Items)
+	}
+	if len(p.Properties) > 0 {
+		nested := map[string]any{}
+		for field, child := range p.Properties {
+			nested[field] = propertyWire(child)
+		}
+		entry["properties"] = nested
+		if len(p.Required) > 0 {
+			entry["required"] = p.Required
+		}
+	}
+	return entry
+}
+
+// normalise pushes a value through JSON so Go types do not decide the compare.
+func normalise(v any) map[string]any {
+	out, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		panic(err)
+	}
+	return m
+}
+
 // Offline: every advertised constraint must survive, and none may be added.
 func TestSchemasSerializeThroughTheSDK(t *testing.T) {
 	for _, spec := range toolSpecs() {
 		properties := map[string]any{}
 		for field, p := range spec.InputSchema.Properties {
-			entry := map[string]any{"type": p.Type, "description": p.Description}
-			if p.Enum != nil {
-				entry["enum"] = p.Enum
-			}
-			if p.Pattern != "" {
-				entry["pattern"] = p.Pattern
-			}
-			if p.MaxLength > 0 {
-				entry["maxLength"] = p.MaxLength
-			}
-			if p.Minimum != nil {
-				entry["minimum"] = *p.Minimum
-			}
-			if p.Maximum != nil {
-				entry["maximum"] = *p.Maximum
-			}
-			properties[field] = entry
+			properties[field] = propertyWire(p)
 		}
 
 		tool := anthropic.ToolParam{
@@ -348,29 +534,7 @@ func TestSchemasSerializeThroughTheSDK(t *testing.T) {
 				t.Errorf("%s: property %q is missing", spec.Name, field)
 				continue
 			}
-
-			want := map[string]any{"type": p.Type, "description": p.Description}
-			if p.Enum != nil {
-				enum := make([]any, len(p.Enum))
-				for i, v := range p.Enum {
-					enum[i] = v
-				}
-				want["enum"] = enum
-			}
-			if p.Pattern != "" {
-				want["pattern"] = p.Pattern
-			}
-			if p.MaxLength > 0 {
-				want["maxLength"] = float64(p.MaxLength)
-			}
-			if p.Minimum != nil {
-				want["minimum"] = float64(*p.Minimum)
-			}
-			if p.Maximum != nil {
-				want["maximum"] = float64(*p.Maximum)
-			}
-
-			if !reflect.DeepEqual(got, want) {
+			if want := normalise(propertyWire(p)); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s.%s serialized as %v, want %v", spec.Name, field, got, want)
 			}
 		}
@@ -382,73 +546,164 @@ func TestSerializationComparisonDetectsAnAlteredConstraint(t *testing.T) {
 	days := propertyOf(t, toolReconcile, "days")
 	namespace := propertyOf(t, toolAnalyze, "namespace")
 	period := propertyOf(t, toolAnalyze, "period")
+	planProp := propertyOf(t, toolSubmitPlan, "plan")
+
+	nestedDropped := planProp
+	nestedDropped.Properties = map[string]Property{"id": planProp.Properties["id"]}
+
+	nestedRequired := planProp
+	nestedRequired.Required = []string{"id"}
 
 	mutations := map[string]Property{
-		"enum dropped":       {Type: provider.Type, Description: provider.Description},
-		"enum shortened":     {Type: provider.Type, Description: provider.Description, Enum: []string{"aws", "azure"}},
-		"minimum dropped":    {Type: days.Type, Description: days.Description, Maximum: days.Maximum},
-		"maximum changed":    {Type: days.Type, Description: days.Description, Minimum: days.Minimum, Maximum: new(366)},
-		"maxLength dropped":  {Type: namespace.Type, Description: namespace.Description, Pattern: namespace.Pattern},
-		"pattern changed":    {Type: period.Type, Description: period.Description, Pattern: `^[0-9]{1,4}[smhdwy]$`},
-		"description edited": {Type: period.Type, Description: "something else", Pattern: period.Pattern},
+		"enum dropped":        {Type: provider.Type, Description: provider.Description},
+		"enum shortened":      {Type: provider.Type, Description: provider.Description, Enum: []string{"aws", "azure"}},
+		"minimum dropped":     {Type: days.Type, Description: days.Description, Maximum: days.Maximum},
+		"maximum changed":     {Type: days.Type, Description: days.Description, Minimum: days.Minimum, Maximum: new(366)},
+		"maxLength dropped":   {Type: namespace.Type, Description: namespace.Description, Pattern: namespace.Pattern},
+		"pattern changed":     {Type: period.Type, Description: period.Description, Pattern: `^[0-9]{1,4}[smhdwy]$`},
+		"description edited":  {Type: period.Type, Description: "something else", Pattern: period.Pattern},
+		"nested fields lost":  nestedDropped,
+		"nested required cut": nestedRequired,
 	}
 
 	originals := map[string]Property{
 		"enum dropped": provider, "enum shortened": provider,
 		"minimum dropped": days, "maximum changed": days,
 		"maxLength dropped": namespace, "pattern changed": period, "description edited": period,
+		"nested fields lost": planProp, "nested required cut": planProp,
 	}
 
 	for name, mutated := range mutations {
-		if reflect.DeepEqual(wireForm(t, mutated), wireForm(t, originals[name])) {
+		if reflect.DeepEqual(normalise(propertyWire(mutated)), normalise(propertyWire(originals[name]))) {
 			t.Errorf("%s: mutation is indistinguishable from the original", name)
 		}
 	}
 }
 
-func wireForm(t *testing.T, p Property) map[string]any {
-	t.Helper()
-	entry := map[string]any{"type": p.Type, "description": p.Description}
-	if p.Enum != nil {
-		entry["enum"] = p.Enum
-	}
-	if p.Pattern != "" {
-		entry["pattern"] = p.Pattern
-	}
-	if p.MaxLength > 0 {
-		entry["maxLength"] = p.MaxLength
-	}
-	if p.Minimum != nil {
-		entry["minimum"] = *p.Minimum
-	}
-	if p.Maximum != nil {
-		entry["maximum"] = *p.Maximum
+// The history has to reach the SDK as the native sequence an adapter will send:
+// assistant turns kept whole, results carrying the id they answer.
+func TestMessageSequenceSerializesThroughTheSDK(t *testing.T) {
+	history := []Message{
+		userMessage(textBlock("cut cost")),
+		{Role: RoleAssistant, Blocks: []Block{
+			textBlock("checking prod"),
+			{Kind: BlockToolCall, Call: &ToolCall{ID: "call_a", Name: toolAnalyze, Args: json.RawMessage(`{"period":"7d"}`)}},
+			{Kind: BlockToolCall, Call: &ToolCall{ID: "call_b", Name: toolGetEvidence, Args: json.RawMessage(`{"evidence_id":"ffffffffffffffff"}`)}},
+		}},
+		userMessage(
+			resultBlock("call_a", `{"ok":true}`, false),
+			resultBlock("call_b", "evidence not in ledger", true),
+		),
 	}
 
-	out, err := json.Marshal(anthropic.ToolInputSchemaParam{Properties: map[string]any{"f": entry}})
+	params := make([]anthropic.MessageParam, 0, len(history))
+	for _, m := range history {
+		blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.Blocks))
+		for _, b := range m.Blocks {
+			switch b.Kind {
+			case BlockText:
+				blocks = append(blocks, anthropic.NewTextBlock(b.Text))
+			case BlockToolCall:
+				blocks = append(blocks, anthropic.NewToolUseBlock(b.Call.ID, b.Call.Args, b.Call.Name))
+			case BlockToolResult:
+				blocks = append(blocks, anthropic.NewToolResultBlock(b.Result.CallID, b.Result.Content, b.Result.IsError))
+			}
+		}
+		if m.Role == RoleAssistant {
+			params = append(params, anthropic.NewAssistantMessage(blocks...))
+		} else {
+			params = append(params, anthropic.NewUserMessage(blocks...))
+		}
+	}
+
+	out, err := json.Marshal(params)
 	if err != nil {
 		t.Fatalf("marshal error = %v", err)
 	}
-	var wire struct {
-		Properties map[string]map[string]any `json:"properties"`
+
+	var wire []struct {
+		Role    string `json:"role"`
+		Content []struct {
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   *bool           `json:"is_error"`
+		} `json:"content"`
 	}
 	if err := json.Unmarshal(out, &wire); err != nil {
-		t.Fatalf("unmarshal error = %v", err)
+		t.Fatalf("round trip error = %v", err)
 	}
-	return wire.Properties["f"]
+
+	if len(wire) != 3 {
+		t.Fatalf("%d messages survived, want 3", len(wire))
+	}
+	for i, want := range []string{"user", "assistant", "user"} {
+		if wire[i].Role != want {
+			t.Errorf("message %d has role %q, want %q", i, wire[i].Role, want)
+		}
+	}
+
+	wantTypes := []string{"text", "tool_use", "tool_use"}
+	if len(wire[1].Content) != len(wantTypes) {
+		t.Fatalf("assistant turn holds %d blocks, want %d", len(wire[1].Content), len(wantTypes))
+	}
+	for i, want := range wantTypes {
+		if wire[1].Content[i].Type != want {
+			t.Fatalf("assistant block %d is %q, want %q", i, wire[1].Content[i].Type, want)
+		}
+	}
+	if wire[1].Content[0].Text != "checking prod" {
+		t.Errorf("assistant text = %q", wire[1].Content[0].Text)
+	}
+	if wire[1].Content[1].ID != "call_a" || wire[1].Content[1].Name != toolAnalyze {
+		t.Errorf("first call serialized as %q/%q", wire[1].Content[1].ID, wire[1].Content[1].Name)
+	}
+	if string(wire[1].Content[1].Input) != `{"period":"7d"}` {
+		t.Errorf("call arguments = %s", wire[1].Content[1].Input)
+	}
+
+	results := wire[2].Content
+	if len(results) != 2 {
+		t.Fatalf("%d result blocks, want 2", len(results))
+	}
+	for i, want := range []string{"call_a", "call_b"} {
+		if results[i].Type != "tool_result" {
+			t.Errorf("result %d is %q, want tool_result", i, results[i].Type)
+		}
+		if results[i].ToolUseID != want {
+			t.Errorf("result %d answers %q, want %q", i, results[i].ToolUseID, want)
+		}
+	}
+	if results[0].IsError == nil || *results[0].IsError {
+		t.Error("the successful result should serialize with is_error false")
+	}
+	if results[1].IsError == nil || !*results[1].IsError {
+		t.Error("the failed result should serialize with is_error true")
+	}
+
+	answered := map[string]bool{}
+	for _, r := range results {
+		answered[r.ToolUseID] = true
+	}
+	for _, b := range wire[1].Content {
+		if b.Type == "tool_use" && !answered[b.ID] {
+			t.Errorf("tool_use %q has no tool_result", b.ID)
+		}
+	}
 }
 
-func TestDecisionRejectsUnknownToolWithoutEchoingIt(t *testing.T) {
-	d := Decision{Kind: DecisionTools, ToolCalls: []ToolCall{{Name: "ZZSENTINELZZ"}}}
-
-	err := d.Validate()
+func TestSemanticsRejectUnknownToolWithoutEchoingIt(t *testing.T) {
+	err := checkSemantics(toolTurn(StopToolUse, toolCallBlock("a", "ZZSENTINELZZ")).Assistant)
 	if err == nil {
 		t.Fatal("expected an unknown tool to be rejected")
 	}
 	if strings.Contains(err.Error(), "ZZSENTINELZZ") {
 		t.Errorf("error echoes the submitted tool name: %v", err)
 	}
-	for _, name := range []string{toolAnalyze, toolSpot, toolReconcile, toolListWorkloads, toolGetEvidence} {
+	for _, name := range []string{toolAnalyze, toolSpot, toolReconcile, toolListWorkloads, toolGetEvidence, toolSubmitPlan, toolDecline} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error should list %q, got %v", name, err)
 		}

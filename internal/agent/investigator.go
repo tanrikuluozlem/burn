@@ -52,7 +52,7 @@ func NewTools(cfg Config, pp *pricing.CloudPricingProvider) *Tools {
 }
 
 func (t *Tools) Analyze(ctx context.Context, in AnalyzeInput) ([]plan.Evidence, error) {
-	report, info, err := t.report(ctx, in.Namespace, in.Period)
+	report, info, err := t.report(ctx, in.Namespace, in.Period, true)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (t *Tools) Analyze(ctx context.Context, in AnalyzeInput) ([]plan.Evidence, 
 }
 
 func (t *Tools) SpotReadiness(ctx context.Context, in SpotInput) ([]plan.Evidence, error) {
-	report, _, err := t.report(ctx, "", in.Period)
+	report, _, err := t.report(ctx, "", in.Period, false)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +105,7 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 		}
 	}
 
-	report, info, err := t.report(ctx, "", "")
+	report, info, err := t.report(ctx, "", "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +179,10 @@ func (t *Tools) periodFor(period string) string {
 	return period
 }
 
-func (t *Tools) report(ctx context.Context, namespace, period string) (*analyzer.CostReport, *collector.ClusterInfo, error) {
+// report reads the cluster for one tool call. Only Analyze asks for execution
+// metadata: it is the one tool returning a workload inventory a plan can name
+// a target from.
+func (t *Tools) report(ctx context.Context, namespace, period string, execMeta bool) (*analyzer.CostReport, *collector.ClusterInfo, error) {
 	period = t.periodFor(period)
 	if period != "" && !validPeriod.MatchString(period) {
 		return nil, nil, fmt.Errorf("invalid period %q: use format like 1h, 7d, 30d", period)
@@ -189,7 +192,11 @@ func (t *Tools) report(ctx context.Context, namespace, period string) (*analyzer
 	if err != nil {
 		return nil, nil, fmt.Errorf("create collector: %w", err)
 	}
-	info, err := coll.Collect(ctx)
+	collect := coll.Collect
+	if execMeta {
+		collect = coll.CollectWithExecutionMetadata
+	}
+	info, err := collect(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("collect cluster data: %w", err)
 	}

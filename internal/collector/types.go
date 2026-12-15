@@ -67,9 +67,15 @@ type LBServiceInfo struct {
 }
 
 type WorkloadInfo struct {
-	Name                  string
-	Namespace             string
-	Kind                  string
+	Name      string
+	Namespace string
+	Kind      string
+	// UID is the object's identity: a workload deleted and recreated under the
+	// same name is a different object.
+	UID string
+	// ResourceVersion is opaque. Kubernetes documents it as a value clients pass
+	// back unmodified and must not parse or compare for ordering.
+	ResourceVersion       string
 	Replicas              int32
 	HasLocalStorage       bool
 	HasGPU                bool
@@ -80,6 +86,25 @@ type WorkloadInfo struct {
 	PDBUsesMaxUnavailable bool
 	PriorityClass         string
 	MonthlyCost           float64
+
+	// Execution metadata: the controller as it is written down, which a later
+	// change would be written against. Every value is text an author chose.
+	//
+	// Populated only by CollectWithExecutionMetadata; Collect leaves them zero.
+	Labels      map[string]string
+	Annotations map[string]string
+	Containers  []ContainerSpec
+}
+
+// ContainerSpec is one container's resource block from the controller's pod
+// template. It carries no environment, image, volume mounts or command;
+// environment in particular is where credentials live.
+type ContainerSpec struct {
+	Name          string
+	CPURequest    int64 // millicores
+	CPULimit      int64 // millicores
+	MemoryRequest int64 // bytes
+	MemoryLimit   int64 // bytes
 }
 
 type ClusterInfo struct {

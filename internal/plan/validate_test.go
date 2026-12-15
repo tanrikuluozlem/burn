@@ -151,7 +151,6 @@ func TestValidateRejectsClusterSavingsForWorkloadTarget(t *testing.T) {
 	}
 }
 
-// The number resolves and matches; only the identity check catches it.
 func TestValidateRejectsMismatchedWorkloadIdentity(t *testing.T) {
 	p, ledger := validPlan()
 	p.Target = Target{Kind: "StatefulSet", Namespace: "db", Name: "pg"}
@@ -287,6 +286,69 @@ func TestValidateRejectsAlteredPrerequisites(t *testing.T) {
 	}
 }
 
+// evidenceNotCollected reads the prerequisite sequence a plan has to reproduce
+// straight from the ledger, so no test has to restate it and none can drift
+// from the fixture.
+func evidenceNotCollected(t *testing.T, ledger []Evidence) []string {
+	t.Helper()
+	for _, e := range ledger {
+		if e.Tool != WorkloadsTool {
+			continue
+		}
+		var doc workloadDoc
+		if err := json.Unmarshal(e.Data, &doc); err != nil {
+			t.Fatalf("decode workload evidence: %v", err)
+		}
+		return doc.NotCollected
+	}
+	t.Fatal("ledger holds no workload evidence")
+	return nil
+}
+
+func TestValidatePrerequisitesMustCopyTheEvidenceExactly(t *testing.T) {
+	_, fixture := validPlan()
+	correct := evidenceNotCollected(t, fixture)
+	if len(correct) < 2 {
+		t.Fatalf("fixture lists %d prerequisites, need at least 2 to test ordering", len(correct))
+	}
+
+	reversed := make([]string, len(correct))
+	for i, v := range correct {
+		reversed[len(correct)-1-i] = v
+	}
+	substituted := append([]string(nil), correct...)
+	substituted[0] += "-substituted"
+
+	for _, tc := range []struct {
+		name   string
+		set    []string
+		accept bool
+	}{
+		{"exact ordered copy", correct, true},
+		{"omitted", nil, false},
+		{"explicitly empty", []string{}, false},
+		{"one entry dropped", correct[:len(correct)-1], false},
+		{"an extra entry", append(append([]string(nil), correct...), "an-uncollected-input"), false},
+		{"an entry duplicated", append(append([]string(nil), correct...), correct[0]), false},
+		{"same entries, reversed", reversed, false},
+		{"one entry substituted", substituted, false},
+		{"entirely invented", []string{"nothing-was-missed"}, false},
+	} {
+		p, ledger := validPlan()
+		p.UnsupportedPrerequisites = tc.set
+
+		err := Validate(p, ledger)
+		switch {
+		case tc.accept && err != nil:
+			t.Errorf("%s: expected acceptance, got %v", tc.name, err)
+		case !tc.accept && err == nil:
+			t.Errorf("%s: expected rejection, the plan was accepted", tc.name)
+		case !tc.accept && !strings.Contains(err.Error(), "unsupported_prerequisites"):
+			t.Errorf("%s: error should name the field, got %v", tc.name, err)
+		}
+	}
+}
+
 func TestValidateRejectsExecutionReadiness(t *testing.T) {
 	for _, readiness := range []string{"execution_eligible", "approved", ""} {
 		p, ledger := validPlan()
@@ -411,7 +473,6 @@ func TestValidateRequiresTargetAndConfidence(t *testing.T) {
 	}
 }
 
-// Without a boundary, ("ab","c") and ("a","bc") hash the same bytes.
 func TestEvidenceIDSeparatesToolFromData(t *testing.T) {
 	if EvidenceID("ab", []byte("c")) == EvidenceID("a", []byte("bc")) {
 		t.Error("tool and data boundary is ambiguous")

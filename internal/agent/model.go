@@ -402,9 +402,10 @@ func planProperty() Property {
 				Enum:        confidenceLevels,
 			},
 			"blockers":                  stringList("Blockers copied from the cited workload."),
-			"unsupported_prerequisites": stringList("Prerequisites the evidence did not collect."),
+			"unsupported_prerequisites": stringList("Every entry of the cited evidence's not_collected, copied in the same order."),
 		},
-		Required: []string{"schema_version", "id", "created_at", "goal", "readiness", "target", "confidence"},
+		Required: []string{"schema_version", "id", "created_at", "goal", "readiness", "target",
+			"confidence", "unsupported_prerequisites"},
 	}
 }
 

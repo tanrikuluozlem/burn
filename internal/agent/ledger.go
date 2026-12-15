@@ -23,6 +23,10 @@ const (
 type ledger struct {
 	records []plan.Evidence
 	byID    map[string]int
+
+	// scope is the operator's investigation boundary; its zero value is
+	// cluster-wide. It narrows what a model may read back, never what is stored.
+	scope Scope
 }
 
 func newLedger() *ledger {
@@ -78,7 +82,6 @@ func (q *workloadQuery) validate() error {
 	return nil
 }
 
-// workloadRef carries identity and the path a plan cites, not figures.
 type workloadRef struct {
 	EvidenceID   string `json:"evidence_id"`
 	Path         string `json:"path"`
@@ -107,7 +110,7 @@ func (l *ledger) ListWorkloads(q workloadQuery) (workloadPage, error) {
 			return workloadPage{}, fmt.Errorf("decode evidence %s: %w", rec.ID, err)
 		}
 		for i, w := range doc.Workloads {
-			if !matches(q, w) {
+			if !matches(q, w) || !l.scope.allowsWorkload(w.Kind, w.Namespace, w.Name) {
 				continue
 			}
 			all = append(all, workloadRef{
@@ -195,7 +198,12 @@ func (l *ledger) GetEvidence(q evidenceQuery) (evidenceFragment, error) {
 		return evidenceFragment{}, fmt.Errorf("evidence %q not in ledger", q.EvidenceID)
 	}
 
-	node, err := walk(l.records[i].Data, q.Path)
+	rec := l.records[i]
+	if err := l.scopeAllows(rec, q.Path); err != nil {
+		return evidenceFragment{}, err
+	}
+
+	node, err := projectRecord(rec.Tool, rec.Data, q.Path)
 	if err != nil {
 		return evidenceFragment{}, err
 	}
@@ -262,4 +270,40 @@ func walk(data json.RawMessage, path string) (any, error) {
 		}
 	}
 	return node, nil
+}
+
+// scopeAllows refuses a read of a workload row the operator did not
+// authorise. Collection is already scoped; this closes the case where one
+// namespace holds several workloads.
+func (l *ledger) scopeAllows(rec plan.Evidence, path string) error {
+	if !l.scope.Restricted() || rec.Tool != plan.WorkloadsTool {
+		return nil
+	}
+	parts := strings.Split(path, ".")
+	if path == "" || (len(parts) == 1 && parts[0] == "workloads") {
+		// A whole-record or whole-array read would hand over rows outside the
+		// scope. Filtering the array instead would renumber it, and a plan
+		// cites workloads by index, so list_workloads stays the way in.
+		return l.scope.outOfScope("reading every workload at once")
+	}
+	if len(parts) < 2 || parts[0] != "workloads" {
+		return nil
+	}
+	i, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return nil
+	}
+
+	var doc workloadEvidence
+	if err := json.Unmarshal(rec.Data, &doc); err != nil {
+		return fmt.Errorf("decode evidence %s: %w", rec.ID, err)
+	}
+	if i < 0 || i >= len(doc.Workloads) {
+		return nil
+	}
+	w := doc.Workloads[i]
+	if !l.scope.allowsWorkload(w.Kind, w.Namespace, w.Name) {
+		return l.scope.outOfScope("that workload")
+	}
+	return nil
 }

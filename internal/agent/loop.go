@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -97,16 +98,40 @@ type Result struct {
 	Ledger      []plan.Evidence
 	Steps       []StepRecord
 	Spent       Spend
+
+	// UnverifiedFields names, by their path in this document, the plan fields the
+	// model wrote and validation never read. Absence from the list is a statement
+	// about provenance, not about whether the change is safe.
+	UnverifiedFields []string `json:",omitempty"`
+}
+
+// unverifiedPlanFields are the model-authored plan fields no validation
+// reads. The paths are written as they serialize: Result carries no struct
+// tags, so the plan sits under "Plan" with snake_case fields.
+var unverifiedPlanFields = []string{
+	"Plan.goal", "Plan.id", "Plan.created_at", "Plan.confidence",
 }
 
 type Runner struct {
 	model  Model
 	tools  Investigator
 	budget Budget
+	scope  Scope
 }
 
 func NewRunner(m Model, t Investigator, b Budget) *Runner {
 	return &Runner{model: m, tools: t, budget: b}
+}
+
+// Restrict narrows the investigation to the operator's scope, which is read
+// here and nowhere else: no tool argument, evidence record, goal or submitted
+// plan can change it.
+func (r *Runner) Restrict(s Scope) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
+	r.scope = s
+	return nil
 }
 
 type run struct {
@@ -128,7 +153,7 @@ func (r *Runner) Run(ctx context.Context, goal string) (Result, error) {
 
 	st := &run{
 		res:         Result{Termination: TerminatedStepBudget},
-		ledger:      newLedger(),
+		ledger:      &ledger{byID: map[string]int{}, scope: r.scope},
 		msgs:        []Message{userMessage(textBlock(goal))},
 		seen:        make(map[string]bool),
 		unavailable: make(map[string]bool),
@@ -290,6 +315,13 @@ func (r *Runner) finish(ctx context.Context, st *run, call *ToolCall) (bool, err
 			st.res.Termination = t
 			return true, nil
 		}
+		// Scope is checked before validation: citations may be flawless while the
+		// target is a workload nobody asked about.
+		if err := r.planInScope(in.Plan); err != nil {
+			st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolSubmitPlan, Error: err.Error()})
+			st.res.Termination = TerminatedInvalidPlan
+			return true, nil
+		}
 		if err := plan.Validate(in.Plan, st.ledger.Records()); err != nil {
 			st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolSubmitPlan, Error: err.Error()})
 			st.res.Termination = TerminatedInvalidPlan
@@ -297,13 +329,13 @@ func (r *Runner) finish(ctx context.Context, st *run, call *ToolCall) (bool, err
 		}
 		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: toolSubmitPlan})
 		st.res.Plan = in.Plan
+		st.res.UnverifiedFields = unverifiedPlanFields
 		st.res.Termination = TerminatedPlan
 		return true, nil
 	}
 	return true, fmt.Errorf("tool %q is not terminal", call.Name)
 }
 
-// ErrProtocol reports a turn Burn can neither record nor replay.
 var ErrProtocol = errors.New("model protocol error")
 
 func protocolErr(format string, args ...any) error {
@@ -419,7 +451,13 @@ func (r *Runner) invoke(ctx context.Context, st *run, call ToolCall) (*Block, bo
 		return failed(call, err), false, nil
 	}
 
-	// Repeats are caught before the tool runs.
+	// Scope is checked before the repeat check, so an out-of-scope call is
+	// refused on every attempt rather than being absorbed as a repeat.
+	if err := r.inScope(call.Name, arg); err != nil {
+		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
+		return failed(call, err), false, nil
+	}
+
 	key := progressKey(call.Name, canonical)
 	if st.seen[key] {
 		st.res.Termination = TerminatedNoProgress
@@ -447,8 +485,12 @@ func (r *Runner) invoke(ctx context.Context, st *run, call ToolCall) (*Block, bo
 		if errors.Is(err, ErrUnavailable) {
 			st.unavailable[call.Name] = true
 		}
-		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: err.Error()})
-		return failed(call, err), false, nil
+		fault := collectFault(call.Name, err)
+		// The error's type is a compile-time identifier and safe to log; its
+		// message is not, so it is dropped here as well as on the model path.
+		slog.Debug("tool collection failed", "tool", call.Name, "fault", fault, "kind", fmt.Sprintf("%T", err))
+		st.record(StepRecord{Op: st.res.Spent.Steps, Tool: call.Name, Error: fault})
+		return faulted(call, fault), false, nil
 	}
 
 	for _, rec := range records {
@@ -469,6 +511,30 @@ func ok(call ToolCall, content string) *Block {
 func failed(call ToolCall, err error) *Block {
 	b := resultBlock(call.ID, err.Error(), true)
 	return &b
+}
+
+func faulted(call ToolCall, content string) *Block {
+	b := resultBlock(call.ID, content, true)
+	return &b
+}
+
+// Collection reaches cluster and billing APIs, whose errors can carry
+// endpoints, ARNs, account ids and bucket names. Nothing keeps that text: the
+// model, the run record and the debug log all receive a category, and only the
+// error's type survives for diagnosis. The tool name is safe to repeat because
+// checkSemantics rejected anything outside the catalogue before this point.
+func collectFault(tool string, err error) string {
+	switch {
+	case errors.Is(err, ErrUnavailable):
+		return tool + " is not configured for this cluster"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return tool + " was cancelled"
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return tool + " timed out"
+	}
+	return tool + " could not collect evidence"
 }
 
 // collect calls a cluster tool, retrying only transient failures.
@@ -732,7 +798,6 @@ func progressKey(name string, canonical []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// collected names the records without copying them into the context.
 func collected(name string, records []plan.Evidence) string {
 	ids := make([]string, 0, len(records))
 	for _, rec := range records {
@@ -767,7 +832,6 @@ func (st *run) reply(content string) {
 	st.msgs = append(st.msgs, userMessage(textBlock(content)))
 }
 
-// answer closes an assistant turn with one user message holding its results.
 func (st *run) answer(results []Block) {
 	if len(results) > 0 {
 		st.msgs = append(st.msgs, userMessage(results...))
@@ -787,4 +851,49 @@ func (st *run) rejectCalls(turn Message, err error) {
 		blocks = append(blocks, resultBlock(c.ID, err.Error(), true))
 	}
 	st.msgs = append(st.msgs, userMessage(blocks...))
+}
+
+// inScope refuses a tool call that would reach outside the investigation. The
+// arguments have already been decoded and validated, so this only has to read
+// them.
+func (r *Runner) inScope(name string, arg any) error {
+	if !r.scope.Restricted() {
+		return nil
+	}
+
+	switch in := arg.(type) {
+	case *AnalyzeInput:
+		if !r.scope.allowsNamespace(in.Namespace) {
+			return r.scope.outOfScope("that namespace")
+		}
+	case *workloadQuery:
+		if in.Namespace != "" && !r.scope.allowsNamespace(in.Namespace) {
+			return r.scope.outOfScope("that namespace")
+		}
+		if in.Name != "" && !r.scope.allowsWorkload(r.scope.Kind, r.scope.Namespace, in.Name) {
+			return r.scope.outOfScope("that workload")
+		}
+		if in.Kind != "" && r.scope.Kind != "" && in.Kind != r.scope.Kind {
+			return r.scope.outOfScope("that workload kind")
+		}
+	case *SpotInput, *ReconcileInput:
+		// Both report on the cluster as a whole: nodes, disks, load balancers
+		// and workloads outside the named namespace. A namespace-scoped
+		// investigation does not carry authority to collect them.
+		if !r.scope.allowsClusterEvidence() {
+			return r.scope.outOfScope("cluster-wide billing and spot evidence")
+		}
+	}
+	return nil
+}
+
+// planInScope refuses a plan about a workload the operator did not authorise.
+func (r *Runner) planInScope(p *plan.Plan) error {
+	if p == nil || !r.scope.Restricted() {
+		return nil
+	}
+	if !r.scope.allowsWorkload(p.Target.Kind, p.Target.Namespace, p.Target.Name) {
+		return r.scope.outOfScope("the plan's target")
+	}
+	return nil
 }

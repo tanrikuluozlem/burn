@@ -267,7 +267,7 @@ func TestFinancialOutcomeNeedsTheChangeDeployed(t *testing.T) {
 	}
 }
 
-// ADR-004: there is no verified state, and no constant spells it.
+// There is no verified state, and no constant spells it.
 func TestNoVerifiedFinancialState(t *testing.T) {
 	for _, f := range []Financial{FinEstimated, FinInconclusive, FinRegressed} {
 		if strings.Contains(strings.ToLower(string(f)), "verif") {

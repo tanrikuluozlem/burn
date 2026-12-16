@@ -1,8 +1,6 @@
-// Package state records what Burn intends to change, so a decision taken in
-// one process can still be acted on, or refused, in another.
-//
-// It holds no authority: a record says an investigation produced a plan and
-// what happened to it since, never that anyone approved the change.
+// Package state records what Burn intends to change, so a decision taken in one
+// process can be acted on, or refused, in another. A record holds no authority:
+// it never means anyone approved the change.
 package state
 
 import (
@@ -18,19 +16,18 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/policy"
 )
 
-// SchemaVersion is the layout this package can read. A record written at any
-// other version is refused rather than guessed at, and left exactly as it is
-// on disk.
+// SchemaVersion is the layout this package can read. Any other version is
+// refused and left on disk untouched.
 //
-// Each boundary is a refusal rather than a migration because the older record
-// lacks evidence that cannot be defaulted without inventing it: version 1 has
-// no authorized operation, version 2 no content identity, revision or step
-// record, version 3 no rollback record of its own, and version 4 no
-// settlement evidence or merge time.
+// Each boundary refuses rather than migrates because the older record lacks
+// evidence that cannot be defaulted: version 1 has no authorized operation,
+// version 2 no content identity, revision or step record, version 3 no rollback
+// record, version 4 no settlement evidence or merge time.
 const SchemaVersion = 5
 
-// Phase is where a run has got to. The names come from the roadmap's
-// milestones, so each corresponds to something Burn will actually observe.
+// Phase is a run's position in its lifecycle. A phase is never assigned
+// directly: Run.To performs the transition and appends it to History, so the
+// phase and the history cannot disagree.
 type Phase string
 
 const (
@@ -45,14 +42,14 @@ const (
 	PhaseDeployed  Phase = "deployed"
 	PhaseVerifying Phase = "verifying"
 
-	// "verified" is deliberately absent: ADR-004 refuses it.
+	// "verified" is deliberately absent: Burn does not compare the bill after the
+	// change, so no phase may claim it.
 	PhaseEstimated    Phase = "estimated"
 	PhaseInconclusive Phase = "inconclusive"
 	PhaseRegressed    Phase = "regressed"
 
-	// Rolling back is a phase of its own because a proposal is not a
-	// restoration: a run is rolling_back from the moment a rollback is
-	// claimed, and rolled_back only once the restoration is observed healthy.
+	// rolling_back from the moment a rollback is claimed; rolled_back only once
+	// the restoration is observed healthy.
 	PhaseRollingBack Phase = "rolling_back"
 
 	// Terminals reachable from most of the run.
@@ -107,14 +104,12 @@ func CanTransition(from, to Phase) bool {
 
 // TargetRef identifies the object a change would be written against.
 //
-// Namespace, kind and name are not identity: a Deployment deleted and
-// recreated under the same name is a different object, and only the UID says
-// so.
+// Only the UID is identity: a Deployment deleted and recreated under the same
+// name is a different object.
 //
 // ResourceVersion is opaque. Kubernetes documents it as a value clients pass
-// back unmodified and must not parse, used for optimistic concurrency. Burn
-// stores it to tell unchanged from changed, never to decide which of two
-// versions is newer.
+// back unmodified and must not parse. Burn uses it to tell unchanged from
+// changed, never to order two versions.
 type TargetRef struct {
 	Kind            string `json:"kind"`
 	Namespace       string `json:"namespace"`
@@ -172,13 +167,10 @@ type Transition struct {
 	Note string    `json:"note,omitempty"`
 }
 
-// Run is one optimization from plan to outcome: the plan, the identity of
-// what it is about, the pre-change resource state a revert would need, and an
-// optional financial baseline.
-//
-// It deliberately carries no workload annotations or labels: recording
-// arbitrary author-supplied text into durable state would persist more than
-// anyone asked for.
+// Run is one optimization from plan to outcome: the plan, the target identity,
+// the pre-change resource state a revert needs, and an optional financial
+// baseline. It carries no workload annotations or labels, so arbitrary
+// author-supplied text never reaches durable state.
 type Run struct {
 	SchemaVersion int        `json:"schema_version"`
 	ID            string     `json:"id"`
@@ -197,15 +189,12 @@ type Run struct {
 	// default answer to "may this be executed".
 	Approval *policy.Approval `json:"approval,omitempty"`
 
-	// Operation is the external operation, absent until one is claimed. The
-	// claim is persisted before the first remote mutation, so a crash leaves a
-	// record saying an owner was chosen rather than nothing.
+	// Operation is absent until claimed. The claim is persisted before the first
+	// remote mutation, so a crash leaves a record naming an owner.
 	Operation *OperationRecord `json:"operation,omitempty"`
 
-	// RollbackApproval is a second operator decision. The forward approval
-	// does not authorise it: an approval is bound to one operation digest,
-	// and undoing a change is a mutation somebody has to decide on in its own
-	// right, against policy as it stands then.
+	// RollbackApproval is a second operator decision. The forward approval is bound
+	// to one operation digest and does not authorise undoing it.
 	RollbackApproval *policy.Approval `json:"rollback_approval,omitempty"`
 
 	Rollback *RollbackRecord `json:"rollback,omitempty"`
@@ -213,9 +202,8 @@ type Run struct {
 	History []Transition `json:"history"`
 }
 
-// Operation statuses. Claimed is written before the first remote mutation and
-// is durable; every other status is reached only by an owner proving its
-// claim.
+// Operation statuses. Claimed is durable and written before the first remote
+// mutation; the rest require an owner proving its claim.
 const (
 	// OperationClaimed means one execution owner has been chosen and the
 	// intent is on disk. A remote mutation may be in flight.
@@ -223,12 +211,8 @@ const (
 	OperationDispatched = "dispatched"
 )
 
-// Rollback statuses.
-//
-// They are separate from the forward operation's because a rollback is a
-// separate mutation with its own authorization, its own owner and its own
-// remote artifacts. Each one is a fact somebody established, and the
-// distinctions are the point: a proposal is not a merge, a merge is not a
+// Rollback statuses, separate because a rollback has its own authorization,
+// owner and remote artifacts. A proposal is not a merge, a merge is not a
 // restoration, and a restoration is not a healthy workload.
 const (
 	// RollbackClaimed means an owner was chosen and the intent is on disk. A
@@ -247,9 +231,8 @@ const (
 	RollbackComplete = "complete"
 )
 
-// ResourceValue is one request as the source manifest states it. Presence is
-// carried separately because an absent request and a request of zero are
-// different instructions to Kubernetes.
+// ResourceValue is one request as the manifest states it. Presence is separate
+// because absent and zero are different instructions to Kubernetes.
 type ResourceValue struct {
 	Present  bool   `json:"present"`
 	Quantity string `json:"quantity,omitempty"`
@@ -262,9 +245,7 @@ func (v ResourceValue) String() string {
 	return v.Quantity
 }
 
-// validate refuses a value that does not mean one thing. Absent with a
-// quantity, and present without one, are both records two readers would read
-// differently.
+// validate refuses absent-with-a-quantity and present-without-one.
 func (v ResourceValue) validate(what string) error {
 	switch {
 	case !v.Present && v.Quantity != "":
@@ -280,9 +261,8 @@ func (v ResourceValue) validate(what string) error {
 	return nil
 }
 
-// ResourceDelta is what the operation changes, and only that. A field absent
-// from Changed is not touched by the forward operation and must not be
-// touched by a revert.
+// ResourceDelta is what the operation changes. A field absent from Changed is
+// touched by neither the forward operation nor a revert.
 type ResourceDelta struct {
 	Changed []string      `json:"changed"` // "cpu", "memory"
 	CPUFrom ResourceValue `json:"cpu_from"`
@@ -300,14 +280,9 @@ func (d ResourceDelta) Changes(name string) bool {
 	return false
 }
 
-// Validate checks that the delta says exactly one thing about each resource
-// it claims to change, and nothing about any other: a resource named in
-// Changed with no value to write, or a value recorded for a resource that is
-// not changed, would let a later reader believe the operation did something
-// it did not.
-//
-// It is exported because rollout verification is asked about a delta and has
-// to refuse a malformed one before comparing anything.
+// Validate checks the delta says exactly one thing per changed resource and
+// nothing about any other. Exported because rollout verification must refuse a
+// malformed delta before comparing anything.
 func (d ResourceDelta) Validate() error {
 	if len(d.Changed) == 0 {
 		return fmt.Errorf("the expected change names no resource")
@@ -340,8 +315,7 @@ func (d ResourceDelta) Validate() error {
 		}
 		if seen[f.name] {
 			if !f.to.Present {
-				// The forward operation writes a value; removing a request is not
-				// something Burn does, so an absent destination means the record does
+				// Burn never removes a request, so an absent destination means the record does
 				// not describe the change it claims.
 				return fmt.Errorf("the expected change names %s but records no value to write", f.name)
 			}
@@ -354,12 +328,10 @@ func (d ResourceDelta) Validate() error {
 	return nil
 }
 
-// AuthorizedOperation is what an operator authorized, fixed at claim time.
-//
-// It is immutable: DirStore refuses a write that alters it once set. Recovery
-// and rollback read their destination from here and never from a caller, so a
-// later invocation cannot be pointed at a different repository, branch, path
-// or container. It holds identifiers and quantities, and no credential.
+// AuthorizedOperation is what an operator authorized, fixed at claim time and
+// immutable: DirStore refuses any write that alters it. Recovery and rollback
+// read their destination from here, never from a caller, so a later invocation
+// cannot be redirected. It holds no credential.
 type AuthorizedOperation struct {
 	// Digest is policy.Approval.OperationDigest, the binding between the
 	// approval and this exact operation.
@@ -380,10 +352,9 @@ type AuthorizedOperation struct {
 	BlobSHA    string `json:"blob_sha"`
 
 	PatchSHA256 string `json:"patch_sha256"`
-	// ContentSHA256 is the sha256 of the exact manifest bytes this operation
-	// writes, computed before anything remote is touched. It lets
-	// reconciliation ask whether what is on a branch is the authorized change
-	// rather than whether it touches the authorized path.
+	// ContentSHA256 is the sha256 of the manifest bytes this operation writes,
+	// computed before anything remote is touched, so reconciliation can ask whether
+	// a branch holds the authorized change rather than merely the authorized path.
 	ContentSHA256 string `json:"content_sha256"`
 	// Expected is the manifest change: what the source said and what it will
 	// say. Its provenance is the source manifest, never the live workload.
@@ -394,9 +365,8 @@ type AuthorizedOperation struct {
 	Attempt   int       `json:"attempt"`
 }
 
-// fingerprint hashes a value's JSON form. A value that cannot be marshalled
-// gets a constant no real value produces, so an encoding failure reads as
-// changed rather than unchanged.
+// fingerprint hashes a value's JSON form. An unmarshallable value gets a
+// constant no real value produces, so encoding failure reads as changed.
 func fingerprint(v any) string {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -415,11 +385,9 @@ func (a *AuthorizedOperation) fingerprint() string {
 	return fingerprint(*a)
 }
 
-// isHex64 reports whether s is a SHA-256 as Burn writes one: 64 lower-case
-// hex characters, no prefix, no abbreviation.
-//
-// It is not applied to Git object identifiers: those are the host's, are
-// sha-1 or sha-256 depending on the repository, and are abbreviated by hosts.
+// isHex64 reports whether s is a SHA-256 as Burn writes one: 64 lower-case hex
+// characters. Not applied to Git object identifiers, which are the host's and
+// may be sha-1 or abbreviated.
 func isHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -502,11 +470,10 @@ func (a *AuthorizedOperation) validate() error {
 	return a.Target.Validate()
 }
 
-// Remote steps, recorded as each completes under the owner's claim. They
-// exist because the artifacts are not all self-describing: a commit has a sha
-// to record, a created branch has nothing but the fact that it was created,
-// and without that fact recovery cannot tell "never got that far" from "got
-// that far and the process died".
+// Remote steps, recorded as each completes under the owner's claim. A created
+// branch leaves no artifact of its own, so without the record recovery cannot
+// distinguish a step never attempted from one that completed before the
+// process stopped.
 const (
 	StepBranch      = "branch"
 	StepCommit      = "commit"
@@ -516,14 +483,10 @@ const (
 func stepOrder() []string { return []string{StepBranch, StepCommit, StepPullRequest} }
 
 // Observation is what a read-only reconciliation established, kept apart from
-// the owner's progress. Writing what it saw into Status or PRURL would make
-// an observation indistinguishable from the owner's own record, and an
-// observation is always of the past.
+// the owner's progress so the two stay distinguishable.
 type Observation struct {
 	// TakenAt is when the observer read the record, and what observations are
-	// ordered by. Ordering by completion time would be wrong: two
-	// reconciliations can overlap, and the one that started first can finish
-	// last.
+	// ordered by: overlapping reconciliations can finish out of order.
 	TakenAt time.Time `json:"taken_at"`
 	// At is when the observation was completed and recorded. The gap between
 	// the two is how long the remote questions took.
@@ -557,36 +520,28 @@ func (o Observation) validate() error {
 // spelling lives with the record rather than in the package that produces it.
 const ObservedMerged = "merged"
 
-// OperationSeen is the operation an observer read, named so the store can
-// refuse an observation of a record that has since moved.
+// OperationSeen is the operation an observer read, so the store can refuse an
+// observation of a record that has since moved.
 //
-// ClaimID here is an identifier, not a credential: it answers which operation
-// was looked at, never whether the observer may write.
-//
-// Revision is why a claim and a status are not enough. Progress moves within
-// a status — a dispatch records the branch, then the commit, staying
-// "claimed" throughout — so only the revision tells an observation apart from
-// one taken against a record that no longer exists.
+// ClaimID is an identifier, not a credential. Revision is needed because
+// progress moves within a status, so only it distinguishes an observation taken
+// against a record that no longer exists.
 type OperationSeen struct {
 	ClaimID  string
 	Status   string
 	Revision int
 }
 
-// AuthorizedRollback is what an operator authorized for the rollback, fixed
-// at claim time and immutable afterwards.
-//
-// It is a separate type from AuthorizedOperation because it authorises a
-// different thing: the forward authorization says write these new values,
-// this says put these recorded values back. Collapsing them would let the
-// forward digest stand for either. It holds no credential.
+// AuthorizedRollback is what an operator authorized for the rollback, fixed at
+// claim time and immutable. It is a separate type because collapsing it into
+// AuthorizedOperation would let one digest stand for both directions. It holds
+// no credential.
 type AuthorizedRollback struct {
 	// Digest is policy.Approval.OperationDigest for the rollback, binding the
 	// second approval to this exact restoration.
 	Digest string `json:"digest"`
-	// Forward is the forward Digest this undoes and ForwardClaimID the
-	// attempt that performed it: which mutation is being reversed, not merely
-	// which workload.
+	// Forward and ForwardClaimID name which mutation is reversed, not merely which
+	// workload.
 	Forward        string `json:"forward_digest"`
 	ForwardClaimID string `json:"forward_claim_id"`
 
@@ -598,16 +553,14 @@ type AuthorizedRollback struct {
 	Head    string `json:"head_branch"`
 
 	Target TargetRef `json:"target"`
-	// Prepared is the same object as it stood when this rollback was
-	// prepared. Its uid is Target's, but its resource version is not and must
-	// not be: a successful forward rollout moves it, as does any controller
-	// status write.
+	// Prepared is the object as it stood when the rollback was prepared. Its uid is
+	// Target's; its resource version is not, because a forward rollout or any
+	// controller status write moves it.
 	Prepared  TargetRef `json:"prepared"`
 	Container string    `json:"container"`
 
-	// BaseCommit is the commit the revert branch is created from and the
-	// manifest was read at; BlobSHA is that manifest's blob. Neither is the
-	// forward operation's: the rollback reads the source as it stands now.
+	// BaseCommit and BlobSHA are the revert branch's own base, not the forward
+	// operation's: the rollback reads the source as it stands now.
 	BaseCommit string `json:"base_commit"`
 	BlobSHA    string `json:"blob_sha"`
 
@@ -615,10 +568,9 @@ type AuthorizedRollback struct {
 	// writes, computed before anything remote is touched.
 	ContentSHA256 string `json:"content_sha256"`
 
-	// Restore is the change the rollback makes, in the same direction as any
-	// other: From is what the source holds now, To is the forward
-	// operation's recorded pre-change value, and Changed names exactly the
-	// resources the forward operation changed.
+	// Restore is the rollback's change: From is what the source holds now, To the
+	// forward operation's recorded pre-change value, Changed exactly the resources
+	// it changed.
 	Restore ResourceDelta `json:"restore"`
 
 	ClaimID   string    `json:"claim_id"`
@@ -690,23 +642,16 @@ func (a *AuthorizedRollback) validate() error {
 	return a.Target.Validate()
 }
 
-// Progress is what an owner has done remotely and what an observer saw,
-// shared by the forward operation and the rollback because both record the
-// same kind of fact.
-//
-// It holds no behaviour beyond reporting on itself: the store decides who may
-// write which part, and the two records' statuses and authorizations stay
-// their own.
+// Progress is what an owner did remotely and what an observer saw, shared by
+// the forward operation and the rollback. The store decides who may write which
+// part; the two records' statuses and authorizations stay their own.
 type Progress struct {
 	Status    string    `json:"status"`
 	StartedAt time.Time `json:"started_at"`
 
-	// Revision counts the writes an owner has made to this progress. The
-	// claim is revision 1 and every accepted owner write that changes
-	// progress is the next; an observation names the revision it was taken
-	// against.
-	//
-	// It is not a lock and not a fence: it orders writes the store's lock has
+	// Revision counts owner writes: the claim is 1 and each accepted write that
+	// changes progress is the next. An observation names the revision it was taken
+	// against. It is not a lock or a fence; it orders writes the store's lock has
 	// already serialised.
 	Revision int `json:"revision"`
 
@@ -726,27 +671,22 @@ type Progress struct {
 	Observed *Observation `json:"observed,omitempty"`
 }
 
-// OperationRecord is the run's record of the forward operation: the immutable
-// authorization and the mutable progress, in one place so the two cannot
-// disagree.
+// OperationRecord pairs the immutable authorization with the mutable progress.
 type OperationRecord struct {
 	Authorized AuthorizedOperation `json:"authorized"`
 	Progress
 }
 
-// RollbackRecord is a second record rather than more fields on the first,
-// because a rollback is a separate mutation: a different authorization,
-// operator decision, branch, commit and pull request, performed by a
-// different owner. Keeping its identities on the forward record would mean
-// the rollback's owner writing into the forward owner's progress.
+// RollbackRecord is separate from OperationRecord because a rollback has its
+// own authorization, decision, branch, commit, request and owner. Sharing one
+// record would mean the rollback's owner writing into the forward owner's
+// progress.
 type RollbackRecord struct {
 	Authorized AuthorizedRollback `json:"authorized"`
 	Progress
 
-	// MergedAt is when the revert request was observed merged, taken from the
-	// observation that established it. It is the boundary restoration
-	// evidence has to come after: a healthy workload observed before this
-	// instant was the forward change, not the restoration.
+	// MergedAt is when the revert request was observed merged. Restoration evidence
+	// must come after it: a healthy workload seen earlier was the forward change.
 	MergedAt time.Time `json:"merged_at,omitempty"`
 
 	// Evidence records what each status rested on and when, so a reader can
@@ -796,9 +736,8 @@ func (e SettlementEvidence) validate() error {
 	return nil
 }
 
-// operationStatusOrder and rollbackStatusOrder are the orders their statuses
-// happen in. A status moves forward through its order or stays; going back
-// would mean something that happened has un-happened.
+// operationStatusOrder and rollbackStatusOrder fix the order statuses happen
+// in. A status moves forward or stays; it never goes back.
 func operationStatusOrder() []string {
 	return []string{OperationClaimed, OperationDispatched}
 }
@@ -822,10 +761,9 @@ func StatusRank(status string) int { return rank(operationStatusOrder(), status)
 // RollbackStatusRank is where a rollback status sits in its order, or -1.
 func RollbackStatusRank(status string) int { return rank(rollbackStatusOrder(), status) }
 
-// ProgressFingerprint covers everything an owner writes, so the store can
-// tell a write that touched progress from one that did not. The observation
-// is deliberately outside it: progress belongs to the owner, an observation to
-// an observer.
+// ProgressFingerprint covers everything an owner writes, so the store can tell
+// a write that touched progress from one that did not. The observation is
+// outside it: progress belongs to the owner, an observation to an observer.
 func (p *Progress) ProgressFingerprint() string {
 	if p == nil {
 		return ""
@@ -885,9 +823,9 @@ func (b *RollbackRecord) OwnedBy(claimID string) bool {
 	return b != nil && claimID != "" && b.Authorized.ClaimID == claimID
 }
 
-// validateProgress is the part of validity both records share: a status in a
-// known order, a start time, steps in order, and identities that agree with
-// the steps that produced them.
+// validateProgress is the validity both records share: a known status, a start
+// time, ordered steps, and identities agreeing with the steps that produced
+// them.
 func (p *Progress) validateProgress(order []string, what string) error {
 	if rank(order, p.Status) < 0 {
 		return fmt.Errorf("unknown %s status %q", what, p.Status)
@@ -939,9 +877,8 @@ func (o *OperationRecord) validate() error {
 		return err
 	}
 
-	// Progress and status have to say the same thing: a pull request recorded
-	// against a claim, or a status claiming a pull request without one, would
-	// each read as a fact nothing established.
+	// Progress and status must agree: either mismatch reads as a fact nothing
+	// established.
 	hasPR := o.PRURL != "" || o.PRNumber != 0
 	switch o.Status {
 	case OperationClaimed:
@@ -972,10 +909,9 @@ func SettledStatuses(status string) []string {
 	return order[first : at+1]
 }
 
-// validateEvidence makes the evidence chain a property of the record rather
-// than of whoever wrote it. The chain is what distinguishes a rollback
-// somebody watched from one somebody asserted, so it has to be complete, in
-// order, and consistent with the status it supports.
+// validateEvidence makes the chain a property of the record rather than of its
+// writer. It distinguishes a rollback somebody watched from one somebody
+// asserted, so it must be complete, ordered and consistent with its status.
 func (b *RollbackRecord) validateEvidence() error {
 	want := SettledStatuses(b.Status)
 	if len(b.Evidence) != len(want) {
@@ -1164,15 +1100,13 @@ func (r *Run) validate() error {
 	return r.validateRollback()
 }
 
-// validateOperation is where the operation stops being a structure that
-// merely decodes and becomes one the rest of Burn may rely on.
+// validateOperation makes a decoded operation one the rest of Burn may rely on.
 //
 // Immutability is not validity: the store refuses to alter an authorization,
-// which says nothing about whether it was coherent when written or still
-// agrees with the run around it. Both are asked here, on every write and
-// every read back.
+// which says nothing about whether it was coherent when written or still agrees
+// with the run. Both are asked here, on every write and read back.
 //
-// Nothing here looks at a clock. An expired approval still explains what was
+// Nothing here looks at a clock: an expired approval still explains what was
 // authorized, and reconciling an abandoned operation must not need live
 // permission.
 func (r *Run) validateOperation() error {
@@ -1209,9 +1143,8 @@ func (r *Run) validateOperation() error {
 			r.ID, r.Approval.TargetUID, r.Target.UID)
 	}
 
-	// The container the operation names has to be the one whose pre-change
-	// state the run recorded, or a revert would read one container's values
-	// while the forward change was written to another.
+	// The operation's container must be the one whose pre-change state the run
+	// recorded, or a revert would restore the wrong container's values.
 	switch {
 	case len(r.PreState) != 1:
 		return fmt.Errorf("run %s holds an operation but recorded %d containers; "+
@@ -1233,11 +1166,10 @@ func (r *Run) validateOperation() error {
 	return nil
 }
 
-// validateRollback asks the same questions of the rollback, plus those that
-// exist only because it undoes something: that it names the operation it
-// reverses, that its approval is not the one that authorised the forward
-// change, and that what it puts back is exactly what that operation recorded
-// taking away. It looks at no clock either.
+// validateRollback asks the same questions plus those specific to undoing: that
+// it names the operation it reverses, that its approval is not the forward one,
+// and that it restores exactly what that operation recorded taking away. It
+// looks at no clock either.
 func (r *Run) validateRollback() error {
 	b := r.Rollback
 

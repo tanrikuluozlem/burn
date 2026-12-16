@@ -26,12 +26,10 @@ func NewAnthropicModel(apiKey string, opts ...option.RequestOption) *AnthropicMo
 const charsPerToken = 4
 
 // EstimateInputTokens approximates the request locally, with no provider call
-// behind it.
-//
-// It is advisory: an under-estimate does not stop the call, so the tokens are
-// spent. The loop's check on reported usage runs afterwards and detects an
-// overrun rather than preventing one, which bounds the budget at roughly one
-// call's input beyond its nominal limit.
+// behind it. It is advisory: an under-estimate does not stop the call, so the
+// tokens are spent. The loop's check on reported usage runs afterwards and
+// detects an overrun rather than preventing one, which bounds the budget at
+// roughly one call's input beyond its nominal limit.
 func (m *AnthropicModel) EstimateInputTokens(req Request) int {
 	chars := len(req.System)
 	for _, msg := range req.Messages {

@@ -75,15 +75,13 @@ type commitResponse struct {
 	Errors []graphqlError `json:"errors"`
 }
 
-// commitOnBranch performs the conditional write.
-//
-// GraphQL answers almost everything with HTTP 200 and an errors array, and
-// GitHub documents no machine-readable code for "the head was not what you
-// expected". Reading the server's prose would make Burn's safety depend on an
-// error string, so anything that is not a fully validated success is an
-// ambiguous outcome: nothing retries and nothing reports it as clean.
-//
-// There is no fallback to the REST contents write.
+// commitOnBranch performs the conditional write. GraphQL answers almost
+// everything with HTTP 200 and an errors array, and GitHub documents no
+// machine-readable code for "the head was not what you expected". Reading the
+// server's prose would make Burn's safety depend on an error string, so anything
+// that is not a fully validated success is an ambiguous outcome: nothing retries
+// and nothing reports it as clean. There is no fallback to the REST contents
+// write.
 func (p *Provider) commitOnBranch(ctx context.Context, r repo, branch, expectedHead,
 	path string, content []byte, headline string) (string, error) {
 

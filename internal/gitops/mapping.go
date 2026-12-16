@@ -1,13 +1,14 @@
-// Package gitops resolves which repository defines a workload.
+// Package gitops resolves which repository defines a workload, from an explicit
+// mapping the operator writes.
 //
-// ADR-001 settled the mechanism: an explicit mapping the operator writes.
-// Reading Argo CD Application resources was rejected because it needs
-// argoproj.io in the ClusterRole, which conflicts with the read-only
-// guarantee, and because it binds Burn to one controller.
+// Reading Argo CD Application resources was rejected: it would widen Burn's
+// ClusterRole to argoproj.io resources it otherwise never reads, and bind Burn
+// to one controller. Both reads are read-only; the objection is the breadth of
+// the access, not its kind.
 //
 // Cluster metadata is never an authorization input. Markers are read only to
-// notice that the cluster disagrees with the mapping; they never choose a
-// repository, a branch or a path.
+// notice disagreement with the mapping; they never choose a repository, branch
+// or path.
 package gitops
 
 import (
@@ -41,10 +42,9 @@ func (s Source) validate() error {
 	return nil
 }
 
-// WorkloadKey identifies the controller a rule is about. Identity is the
-// cluster's own triple; a UID would be ideal but an operator writing a config
-// file does not have one to hand, and the mapping is checked against the UID
-// of the object actually resolved at the point of use.
+// WorkloadKey identifies the controller a rule is about. The key is the
+// namespace/kind/name triple because a config file cannot hold a UID; the UID
+// is checked where the object is resolved.
 type WorkloadKey struct {
 	Namespace string `json:"namespace"`
 	Kind      string `json:"kind"`
@@ -58,8 +58,8 @@ type Rule struct {
 	Source   Source      `json:"source"`
 }
 
-// Config is the whole mapping. Its zero value maps nothing, so an operator who
-// has not written a rule gets a refusal rather than a guess.
+// Config is the whole mapping. Its zero value maps nothing, so an unmapped
+// workload is refused rather than guessed.
 type Config struct {
 	Rules []Rule `json:"rules"`
 }
@@ -96,8 +96,8 @@ func (c Config) Validate() error {
 }
 
 // Ownership markers live in the map upstream writes them to; reading a label
-// out of the annotation map finds nothing, which reads as "unmanaged".
-// Verified against upstream on 2026-12-15:
+// from the annotation map finds nothing and reads as "unmanaged". Verified
+// against upstream on 2026-12-15:
 //
 //   - Argo CD writes argocd.argoproj.io/tracking-id as an ANNOTATION and
 //     app.kubernetes.io/instance as a LABEL, selected by
@@ -131,20 +131,20 @@ var ownershipLabels = []string{
 // OwnershipAnnotations returns the allowlist the collector records.
 func OwnershipAnnotations() []string { return append([]string(nil), ownershipAnnotations...) }
 
-// OwnershipLabels is the same contract for labels. Burn does not copy a
-// workload's labels wholesale: a label value can name a person or a team.
+// OwnershipLabels is the same contract for labels; labels are not copied
+// wholesale, because a label value can name a person or a team.
 func OwnershipLabels() []string { return append([]string(nil), ownershipLabels...) }
 
-// Ownership is what the cluster claims about who manages a workload. It is an
+// Ownership is what the cluster claims about who manages a workload: an
 // observation, not a permission.
 type Ownership struct {
 	// Controller names the GitOps system, when one is recognisable.
 	Controller string
-	// Application is that system's own name for the thing, which is a third
-	// identity: not the Kubernetes controller and not the repository.
+	// Application is the GitOps system's own name, a third identity distinct from
+	// the controller and the repository.
 	Application string
-	// Conflicted records that more than one controller claims the workload. The
-	// application name is then withheld: there is no single answer.
+	// Conflicted means more than one controller claims the workload; the
+	// application name is then withheld.
 	Conflicted bool
 }
 
@@ -152,10 +152,10 @@ type Ownership struct {
 //
 //	argocd.argoproj.io/tracking-id: my-app:apps/Deployment:default/my-deployment
 //
-// that is, <app>:<group>/<kind>:<namespace>/<name>. The tail names the object
-// the marker belongs to and is checked against the object in hand, so a marker
-// copied from another resource is refused. The group is not compared: upstream
-// does not document how it is spelled for core resources.
+// that is, <app>:<group>/<kind>:<namespace>/<name>. The tail is checked against
+// the object in hand, so a marker copied from another resource is refused. The
+// group is not compared: upstream does not document its spelling for core
+// resources.
 func trackingID(v string, k WorkloadKey) (string, bool) {
 	parts := strings.Split(v, ":")
 	if len(parts) != 3 {
@@ -176,12 +176,9 @@ func trackingID(v string, k WorkloadKey) (string, bool) {
 	return app, true
 }
 
-// ReadOwnership interprets the allowlisted markers for one workload. An
-// unrecognised or absent marker yields an empty Ownership: Burn does not know,
-// rather than nothing manages the workload.
-//
-// Where two controllers claim the same workload the result is Conflicted with
-// no application name, a disagreement the operator settles.
+// ReadOwnership interprets the allowlisted markers for one workload. An absent
+// or unrecognised marker yields an empty Ownership — not known, rather than
+// unmanaged. Two controllers claiming one workload yields Conflicted.
 func ReadOwnership(labels, annotations map[string]string, k WorkloadKey) Ownership {
 	var found []Ownership
 
@@ -210,9 +207,8 @@ func ReadOwnership(labels, annotations map[string]string, k WorkloadKey) Ownersh
 		return Ownership{Conflicted: true}
 	}
 
-	// A bare instance label last, and with no controller: a Kubernetes-recommended
-	// label any tool or person may set, which is why Argo CD's own documentation
-	// recommends the annotation instead.
+	// A bare instance label last and with no controller: it is a
+	// Kubernetes-recommended label any tool may set.
 	if app := labels["app.kubernetes.io/instance"]; app != "" {
 		return Ownership{Application: app}
 	}
@@ -226,11 +222,9 @@ type Resolution struct {
 	Ownership Ownership
 }
 
-// Resolve finds the one rule for a workload.
-//
-// targetUID is carried through rather than matched against the rule, because a
-// config file cannot hold a UID. Binding the resolution to it is what lets a
-// later step confirm it is still acting on the same object.
+// Resolve finds the one rule for a workload. targetUID is carried through
+// rather than matched, because a config file cannot hold a UID; binding it here
+// lets a later step confirm the same object.
 func (c Config) Resolve(k WorkloadKey, targetUID string, labels, annotations map[string]string) (*Resolution, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err

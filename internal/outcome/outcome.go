@@ -1,11 +1,10 @@
-// Package outcome reports what happened to a run.
+// Package outcome reports what happened to a run, as two separate reports:
+// operational progress and financial knowledge. A merged pull request and a
+// healthy rollout say nothing about a bill.
 //
-// Two reports, never one: an operational outcome says how far the change got,
-// a financial outcome says what is known about money. A merged pull request
-// and a healthy rollout say nothing about a bill.
-//
-// ADR-004 is the standing constraint: there is no "verified" financial state
-// and this package does not offer one.
+// There is no "verified" financial state: Burn does not read the bill after a
+// change, so a saving is never more than an estimate against an observed
+// baseline.
 package outcome
 
 import (
@@ -33,8 +32,8 @@ const (
 	OpInconclusive Operational = "inconclusive"
 )
 
-// Financial is the approved set, and only that set. ADR-004 refuses
-// "verified".
+// Financial is the approved set, and only that set. There is deliberately no
+// "verified" value.
 type Financial string
 
 const (
@@ -49,10 +48,9 @@ const (
 	FinRegressed Financial = "regressed"
 )
 
-// Facts are kept apart from each other on purpose: a proposal is not a
-// merge, a merge is not a change in the cluster, a changed spec is not a
-// healthy workload, a healthy workload is not a saving, and an estimated
-// saving is not money off a bill. Each field is set by one piece of evidence.
+// Each field is set by one piece of evidence: a proposal is not a merge, a
+// merge is not a cluster change, a healthy workload is not a saving, and an
+// estimated saving is not money off a bill.
 type Facts struct {
 	// Proposed: a pull request carrying this run's change exists.
 	Proposed bool
@@ -70,8 +68,8 @@ type Facts struct {
 	// SavingsEstimated: the plan's figures were validated against evidence
 	// and a complete pre-change billing window was recorded.
 	SavingsEstimated bool
-	// SavingsVerified is always false. Comparing the bill after the change is
-	// not implemented, and ADR-004 refuses the state.
+	// SavingsVerified is always false: comparing the bill after the change is
+	// not implemented, and the state is refused rather than deferred.
 	SavingsVerified bool
 }
 
@@ -92,19 +90,15 @@ type Report struct {
 	PullRequestURL string
 	RevertURL      string
 
-	// Unattributed names a verification that was handed in and not used, with
-	// the reason: one about something else is not evidence about this run, and
-	// ignoring it silently would hide that.
+	// Unattributed names a verification that was supplied and not used, with the
+	// reason. Ignoring one silently would hide it.
 	Unattributed string
 }
 
-// Describe produces the report from the run and, when one was taken, the
-// rollout verification for this run's own change.
-//
-// v may be nil: a run that never dispatched has nothing to verify. A
-// verification about a different run, operation, object or container is not
-// used; it is named in Unattributed and the report proceeds as if none were
-// supplied.
+// Describe builds the report from the run and, when taken, the rollout
+// verification for this run's change. v may be nil. A verification about a
+// different run, operation, object or container is named in Unattributed and
+// otherwise ignored.
 func Describe(r *state.Run, v *rollout.Verification, now time.Time) (*Report, error) {
 	if r == nil {
 		return nil, fmt.Errorf("no run to describe")
@@ -143,9 +137,8 @@ func attributable(r *state.Run, v *rollout.Verification) (*rollout.Verification,
 		Container: a.Container, Want: a.Expected}
 	switch {
 	case !v.FromVerify():
-		// A fingerprint says which question was asked, not that anybody looked
-		// at a cluster: it is computed from values any caller holds. This is
-		// the half that says the answer came out of Verify.
+		// A fingerprint says which question was asked, not that a cluster was read.
+		// This is the half establishing the answer came from Verify.
 		return nil, "the verification did not come from observing a workload: it was assembled by a " +
 			"caller, decoded, or otherwise produced without a reader"
 	case !v.Answers(r.ID, a.Digest):
@@ -157,9 +150,8 @@ func attributable(r *state.Run, v *rollout.Verification) (*rollout.Verification,
 	case v.Container != a.Container:
 		return nil, fmt.Sprintf("the verification is about container %q, not %q", v.Container, a.Container)
 	case !v.Verifies(want):
-		// The labels can be right and the question still wrong: this refuses a
-		// verification produced against different expected values, which a
-		// comparison of names and digests cannot see.
+		// Refuses a verification produced against different expected values, which
+		// comparing names and digests cannot detect.
 		return nil, "the verification was produced for a different question than this run's: it does " +
 			"not carry the fingerprint of the change this record authorizes"
 	}
@@ -173,9 +165,8 @@ func attributable(r *state.Run, v *rollout.Verification) (*rollout.Verification,
 	return v, ""
 }
 
-// mergeObservation is the authoritative evidence that this run's change was
-// delivered, and when that was seen. A recorded transition into pr_merged is
-// somebody writing it down; an observation is somebody having looked.
+// mergeObservation is the authoritative evidence of delivery and when it was
+// seen. A recorded pr_merged transition is an assertion; this is an observation.
 func mergeObservation(r *state.Run) (*state.Observation, bool) {
 	if r.Operation == nil {
 		return nil, false
@@ -196,9 +187,9 @@ func mergeObservation(r *state.Run) (*state.Observation, bool) {
 	return o, true
 }
 
-// facts reads each fact off the one thing that establishes it. Merged comes
-// from the run's recorded transitions, not from where the run happens to be
-// now: a run that is rolling back was still merged.
+// facts reads each fact from the one thing that establishes it. Merged comes
+// from recorded transitions, not the current phase: a run rolling back was
+// still merged.
 func facts(r *state.Run, v *rollout.Verification) Facts {
 	var f Facts
 	if r.Operation != nil && r.Operation.PRURL != "" {
@@ -208,21 +199,19 @@ func facts(r *state.Run, v *rollout.Verification) Facts {
 	merge, observed := mergeObservation(r)
 	f.MergeObserved = observed
 
-	// The observation is used only if it was taken after the change it is
-	// supposed to be observing was delivered. A healthy workload seen before
-	// the merge was running something else.
+	// Used only if taken after delivery: a healthy workload seen before the merge
+	// was running something else.
 	if v != nil && observed && v.At.After(merge.TakenAt) {
 		f.ChangeObserved = v.SpecMatches
 		f.Healthy = v.Succeeded()
 	}
 
-	// An estimate is about an opportunity in effect: the change delivered by
-	// this run and seen to be, observed in the intended workload, healthy,
-	// priced against a complete window, and still what the workload runs. A
+	// An estimate requires the change delivered and observed in the intended
+	// workload, healthy, priced against a complete window, and still running. A
 	// rollback under way or finished means it is not.
 	f.SavingsEstimated = f.Merged && f.MergeObserved && f.ChangeObserved && f.Healthy && inEffect(r) &&
 		r.Baseline != nil && r.Baseline.Observed() && r.Baseline.Complete()
-	// SavingsVerified stays false. ADR-004.
+	// SavingsVerified stays false.
 	return f
 }
 
@@ -261,9 +250,8 @@ func reached(r *state.Run, p state.Phase) bool {
 	return r.Phase == p
 }
 
-// inEffect reports whether this run's forward change is what the workload is
-// meant to be running now. A rollback under way or complete means it is not,
-// whatever an earlier verification said.
+// inEffect reports whether this run's forward change is what the workload
+// should be running now. A rollback under way or complete means it is not.
 func inEffect(r *state.Run) bool {
 	switch r.Phase {
 	case state.PhaseRollingBack, state.PhaseRolledBack, state.PhaseAbandoned:
@@ -273,9 +261,8 @@ func inEffect(r *state.Run) bool {
 }
 
 func operational(r *state.Run, v *rollout.Verification) (Operational, string) {
-	// A claimed operation is the one case the record cannot be trusted on its
-	// own: an owner was chosen and a remote mutation may have happened without
-	// its outcome being written down.
+	// A claimed operation is the one case the record cannot be trusted alone: a
+	// remote mutation may have happened without its outcome being written down.
 	if r.Operation.Claimed() {
 		detail := "a dispatch was claimed and its outcome has not been confirmed"
 		if r.Operation.Recovery != "" {
@@ -324,8 +311,8 @@ func operational(r *state.Run, v *rollout.Verification) (Operational, string) {
 	return OpInconclusive, "the rollout could not be established: " + v.Reason
 }
 
-// rollingBackReason distinguishes the rollback's own stages: a proposal, a
-// merge and a restoration are three different situations for a reader.
+// rollingBackReason distinguishes the rollback's proposal, merge and
+// restoration stages.
 func rollingBackReason(r *state.Run) string {
 	if r.Rollback == nil {
 		return "a rollback is under way"

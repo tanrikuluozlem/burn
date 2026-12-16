@@ -12,11 +12,8 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/state"
 )
 
-// Result is what a verification established about one operation's change.
-//
-// It is deliberately not a boolean: a healthy workload is not an answer to
-// "did this change land", and the difference between "not yet" and "cannot be
-// answered" is the difference between waiting and stopping.
+// Result is what a verification established. Not a boolean: "not yet" and
+// "cannot be answered" are the difference between waiting and stopping.
 type Result string
 
 const (
@@ -37,12 +34,9 @@ const (
 	ResultUnsupported Result = "unsupported"
 )
 
-// Expectation is what a verification is asked about: the run and the
-// operation as well as the workload.
-//
-// Without the run and operation, a verification is a statement about a
-// workload, and a workload is shared: an unrelated healthy rollout of the
-// same Deployment would satisfy a question asked about this run's change.
+// Expectation names the run and operation as well as the workload. A workload
+// is shared, so without them an unrelated healthy rollout of the same
+// Deployment would satisfy the question.
 type Expectation struct {
 	RunID           string
 	OperationDigest string
@@ -78,16 +72,11 @@ func (e Expectation) validate() error {
 	return nil
 }
 
-// Fingerprint identifies what was asked, not merely who asked it.
-//
-// The run, the operation digest, the object, the container and the exact
-// changed-resource membership, presence and quantities all go into it, so a
-// consumer can recompute it from its own persisted authorization and refuse
-// an answer produced against anything else. Correct identity labels over
-// different expected values produce a different fingerprint.
-//
-// Quantities are canonicalised before hashing, so "0.5" and "500m" are one
-// expectation.
+// Fingerprint identifies what was asked, not who asked it. The run, operation
+// digest, object, container and exact changed-resource membership, presence and
+// quantities all go in, so a consumer recomputes it from its own authorization
+// and refuses an answer produced against different expected values. Quantities
+// are canonicalised, so "0.5" and "500m" are one expectation.
 func (e Expectation) Fingerprint() string {
 	h := sha256.New()
 	write := func(s string) { fmt.Fprintf(h, "%d:%s\n", len(s), s) }
@@ -114,10 +103,9 @@ func (e Expectation) Fingerprint() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// canonical renders a quantity the one way apimachinery renders it, so two
-// spellings of one request hash alike. An unparseable value is hashed as
-// itself: validate has already refused it, and normalising a malformed value
-// would be worse.
+// canonical renders a quantity as apimachinery does, so two spellings of one
+// request hash alike. An unparseable value is hashed as itself; validate has
+// already refused it.
 func canonical(q string) string {
 	parsed, err := resource.ParseQuantity(q)
 	if err != nil {
@@ -150,23 +138,20 @@ type Verification struct {
 
 	At time.Time
 
-	// SpecMatches says the pod template's named container holds exactly the
-	// expected requests and the controller has observed that spec; Healthy
-	// says the rollout finished and its pods are available. Separate, because
-	// a restored spec is not a restored workload.
+	// SpecMatches: the named container holds the expected requests and the
+	// controller has observed that spec. Healthy: the rollout finished and its pods
+	// are available. Separate, because a restored spec is not a restored workload.
 	SpecMatches bool
 	Healthy     bool
 
-	// fromVerify is provenance, and it is unexported on purpose.
+	// fromVerify is provenance, unexported on purpose. A fingerprint is computed
+	// from values anyone holds, so it says which question was asked, not that a
+	// cluster was read. Only Verify sets this, after consulting a Reader, so a
+	// caller's literal or a decoded value arrives unset.
 	//
-	// Expectation answers which question was asked. It does not answer whether
-	// anybody looked at a cluster: a fingerprint is computed from values anyone
-	// holds. This field can only be set by Verify, after a Reader has been
-	// consulted, so a caller's literal or a decoded value arrives unset.
-	//
-	// It does not establish the Reader's authenticity. Within one process it is a
-	// real boundary; across processes it says nothing, because a Verification is
-	// never persisted or transmitted.
+	// It does not authenticate the Reader. Within one process it is a real
+	// boundary; across processes it says nothing, as a Verification is never
+	// persisted or transmitted.
 	fromVerify bool
 
 	// Observation is the rollout read this answer rests on, nil when the
@@ -181,20 +166,17 @@ func (v *Verification) Answers(runID, operationDigest string) bool {
 		v.OperationDigest != "" && v.OperationDigest == operationDigest
 }
 
-// Verifies reports whether this answer was produced for exactly this
-// question — the same object, container and expected values, not merely the
-// same run and operation names. FromVerify is the other half, and a consumer
-// about to persist a lifecycle fact needs both.
+// Verifies reports whether this answer was produced for exactly this question:
+// the same object, container and expected values, not merely the same names.
+// A consumer persisting a lifecycle fact needs this and FromVerify.
 func (v *Verification) Verifies(want Expectation) bool {
 	return v != nil && v.Expectation != "" && v.Expectation == want.Fingerprint()
 }
 
 func (v *Verification) FromVerify() bool { return v != nil && v.fromVerify }
 
-// Coherent refuses an answer whose fields contradict each other. They are
-// separate so they can say different things, which means they can also say
-// impossible ones: a verified result that did not match the spec, a healthy
-// workload whose spec is somebody else's. Verify never produces those.
+// Coherent refuses an answer whose fields contradict each other, such as a
+// verified result that did not match the spec. Verify never produces those.
 func (v *Verification) Coherent() error {
 	if v == nil {
 		return fmt.Errorf("no verification")
@@ -227,12 +209,10 @@ func (v *Verification) Succeeded() bool {
 	return v != nil && v.Result == ResultVerified && v.SpecMatches && v.Healthy
 }
 
-// Verify reads the workload once and answers whether this operation's change
-// is present and whether the rollout for this kind has finished.
-//
-// It will not infer a finished rollout from counters: matching replica counts
-// say some spec rolled out, not which. The spec is compared first, against
-// the authorized UID and the exact container changed.
+// Verify reads the workload once and answers whether this operation's change is
+// present and whether the rollout finished. It never infers completion from
+// counters: matching replica counts say some spec rolled out, not which. The
+// spec is compared first, against the authorized UID and container.
 func Verify(ctx context.Context, r Reader, want Expectation, now func() time.Time) (*Verification, error) {
 	if now == nil {
 		return nil, fmt.Errorf("a verification needs a clock")
@@ -332,9 +312,8 @@ func Verify(ctx context.Context, r Reader, want Expectation, now func() time.Tim
 	return v, nil
 }
 
-// unsupported names the configurations in which a template change does not
-// propagate on its own, so no amount of waiting makes the question
-// answerable.
+// unsupported names the configurations in which a template change never
+// propagates on its own, so waiting cannot answer the question.
 //
 // Verified against k8s.io/api v0.37.3, apps/v1:
 //
@@ -364,11 +343,10 @@ func unsupported(w *Workload) string {
 	return ""
 }
 
-// specCarries compares the pod template's named container against what was
-// authorized. The two refusals are different answers: wrong values
-// contradict the change, while a container that cannot be found, is named
-// twice, or whose quantity does not parse leaves the question unanswered. An
-// empty first return means the spec carries what was authorized.
+// specCarries compares the named container against what was authorized. Wrong
+// values contradict the change; a container missing, duplicated or carrying an
+// unparseable quantity leaves the question unanswered. An empty first return
+// means the spec carries what was authorized.
 func specCarries(w *Workload, want Expectation) (Result, string) {
 	var found *Container
 	var n int

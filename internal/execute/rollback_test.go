@@ -14,11 +14,10 @@ import (
 )
 
 // undoable builds a run whose forward change has been dispatched and is in the
-// base branch, with an independent rollback approval bound to the rollback.
-//
-// The stub's write lands on the file the base read returns, which is what a
-// merged pull request leaves behind, so the drift check has something real to
-// check against.
+// base branch, with an independent rollback approval bound to the rollback. The
+// stub's write lands on the file the base read returns, which is what a merged
+// pull request leaves behind, so the drift check has something real to check
+// against.
 func undoable(t *testing.T) (*state.Run, RollbackPreflight, *stub, *httpProvider, *state.DirStore, string) {
 	t.Helper()
 	root := t.TempDir()
@@ -496,10 +495,9 @@ func restoredWorkload(spec, healthy bool) *rollout.Workload {
 
 func replicas(n int32) *int32 { return &n }
 
-// workloadReader is the seam Settle reads the cluster through. In production
-// it is the production Kubernetes reader; here it is a fixture, and Settle cannot
-// tell the difference — which is exactly the trust boundary the closure
-// report states.
+// workloadReader is the seam Settle reads the cluster through. In production it
+// is the production Kubernetes reader; here it is a fixture, and Settle cannot
+// tell the difference. That is the trust boundary.
 type workloadReader struct {
 	w   *rollout.Workload
 	err error

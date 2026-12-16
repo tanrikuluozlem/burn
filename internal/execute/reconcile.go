@@ -50,18 +50,16 @@ type Reconciliation struct {
 	PR         *PullRequest
 }
 
-// Reconcile establishes what exists remotely for a claimed operation.
+// Reconcile establishes what exists remotely for a claimed operation. It is
+// read-only and its destination comes from the persisted authorization.
 //
-// It is read-only and its destination comes from the persisted authorization,
-// never from a caller. Existence at the authorized address is not ownership:
-// anyone can push a branch called burn/<id>, and a request that edits the
-// authorized manifest can edit it to say anything. An artifact is attributed
-// to this operation only when the identities agree, the commit descends from
-// the authorized base, and the content at that commit hashes to what was
-// authorized.
+// Existence at the authorized address is not ownership: anyone can push a branch
+// called burn/<id>. An artifact is attributed only when the identities agree,
+// the commit descends from the authorized base, and the content at that commit
+// hashes to what was authorized.
 //
-// It records an observation and changes nothing else. It may run after the
-// approval has expired, and grants no authority to mutate anything.
+// It records an observation, may run after the approval expired, and grants no
+// authority to mutate anything.
 func Reconcile(ctx context.Context, pr Provider, store state.Store, runID string, now Clock) (*Reconciliation, error) {
 	if now == nil {
 		return nil, fmt.Errorf("%w: reconciliation needs a clock", ErrNotEligible)
@@ -86,13 +84,10 @@ func Reconcile(ctx context.Context, pr Provider, store state.Store, runID string
 	return record(store.Observe, runID, seen, result, takenAt, now())
 }
 
-// ReconcileRollback is Reconcile for the rollback's own remote artifacts,
-// asking the same questions against its own branch, base commit and content
-// identity. A forward artifact cannot satisfy it, and it cannot satisfy a
-// forward reconciliation.
-//
-// Whether a merged revert request means the rollback has advanced is a
-// question for Settle, which needs more evidence than this.
+// ReconcileRollback asks Reconcile's questions against the rollback's own
+// branch, base commit and content identity; forward and rollback artifacts
+// cannot satisfy each other. Whether a merged revert means the rollback
+// advanced is Settle's question, and needs more evidence.
 func ReconcileRollback(ctx context.Context, pr Provider, store state.Store, runID string, now Clock) (*Reconciliation, error) {
 	if now == nil {
 		return nil, fmt.Errorf("%w: reconciliation needs a clock", ErrNotEligible)
@@ -270,10 +265,9 @@ func aboutRequest(ctx context.Context, pr Provider, d destination, found *PullRe
 	return result
 }
 
-// carries answers whether a commit descends from the authorized base and
-// holds exactly the authorized content. Both halves are needed: ancestry says
-// nothing about what was put on the branch, and content says nothing about
-// whether merging would bring an unrelated history along.
+// carries answers whether a commit descends from the authorized base and holds
+// the authorized content. Both are needed: ancestry says nothing about what is
+// on the branch, content nothing about what merging would bring with it.
 func carries(ctx context.Context, pr Provider, d destination, commit, what string) (Finding, string) {
 
 	if commit == d.BaseCommit {

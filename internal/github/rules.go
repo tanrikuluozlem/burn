@@ -11,17 +11,15 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/gitops"
 )
 
-// Writer isolation.
+// Writer isolation. Active restrictions are not exclusive isolation: a branch
+// can carry all four and still be writable by every actor on a bypass list. The
+// gate requires active restrictions, a visible bypass list on every active
+// branch ruleset, and every actor on those lists to be Burn's own verified
+// identity with a bypass mode permitting a direct push. Any one unavailable
+// refuses.
 //
-// Active restrictions are not exclusive isolation: a branch can carry all four
-// and still be writable by every actor on the ruleset's bypass list. The gate
-// requires the restrictions to be active, every active branch ruleset's bypass
-// list to be visible, and every actor on those lists to be Burn's own verified
-// identity with a bypass mode that permits a direct push. Any one unavailable
-// is a refusal.
-//
-// A verification is a reading at a moment: an administrator can change a
-// ruleset afterwards and no endpoint reports it.
+// A verification is a reading at a moment: an administrator can change a ruleset
+// afterwards and no endpoint reports it.
 
 // Verified against docs.github.com (read 2026-12-14):
 //
@@ -244,13 +242,11 @@ func (p *Provider) identity(ctx context.Context) (*Identity, error) {
 // rulesets; a collection that has not ended by then is reported incomplete.
 const maxRulesetPages = 50
 
-// hasNextPage reports whether a link header still offers a next page.
-//
-// The URL is never dereferenced: only rel="next" is read, and the caller
-// builds its own request against the host the destination guard bound.
-// Documented: pagination is complete when "the link header no longer includes
-// a link to the next page", and the header is omitted when all results fit on
-// one page.
+// hasNextPage reports whether a link header still offers a next page. The URL
+// is never dereferenced: only rel="next" is read, and the caller builds its own
+// request against the bound host. Documented: pagination is complete when "the
+// link header no longer includes a link to the next page", and the header is
+// omitted when all results fit on one page.
 func hasNextPage(link string) bool {
 	for _, part := range strings.Split(link, ",") {
 		for _, attr := range strings.Split(part, ";")[1:] {
@@ -264,16 +260,16 @@ func hasNextPage(link string) bool {
 }
 
 // rulesets enumerates the repository's rulesets, parents included, then reads
-// each one back individually, which is where bypass_actors can appear.
+// each back individually, which is where bypass_actors can appear.
 //
 // The collection must be complete or it establishes nothing: a truncated
-// enumeration is indistinguishable from a repository whose later pages are
-// clean. An unreadable page, a malformed page, the page bound or a repeated
-// ruleset id all return an error for the caller to record as unestablished.
+// enumeration is indistinguishable from clean later pages. An unreadable or
+// malformed page, the page bound, or a repeated ruleset id all return an error
+// for the caller to record as unestablished.
 //
 // Documented: per_page max 100 (default 30), page default 1, includes_parents
-// default true, response codes 200, 404 and 500. Inherited rulesets arrive in
-// this same paginated collection.
+// default true, response codes 200, 404 and 500; inherited rulesets arrive in
+// the same paginated collection.
 func (p *Provider) rulesets(ctx context.Context, r repo) ([]Ruleset, error) {
 	var listed []Ruleset
 	seen := map[int64]int{}
@@ -348,11 +344,10 @@ func (p *Provider) rulesets(ctx context.Context, r repo) ([]Ruleset, error) {
 var ErrNotIsolated = fmt.Errorf("%w: exclusive writer isolation is not established for the "+
 	"operation branch", execute.ErrNotEligible)
 
-// RequireWriterIsolation fails closed in every direction: missing
-// restrictions, an unreadable answer, a withheld bypass list, an
-// unidentifiable credential and a foreign bypass actor are all refusals.
-// It runs before claiming and before any mutation, so a refusal leaves
-// nothing behind.
+// RequireWriterIsolation fails closed in every direction: missing restrictions,
+// an unreadable answer, a withheld bypass list, an unidentifiable credential
+// and a foreign bypass actor all refuse. It runs before claiming and before any
+// mutation, so a refusal leaves nothing behind.
 func (p *Provider) RequireWriterIsolation(ctx context.Context, src gitops.Source, branch string) error {
 	got, err := p.CheckWriterIsolation(ctx, src.RepoURL, branch)
 	if err != nil {

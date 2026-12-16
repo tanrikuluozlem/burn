@@ -1,16 +1,13 @@
-// Package patch turns a validated, approved plan into a typed strategic-merge
-// patch over container resource requests.
+// Package patch builds a typed strategic-merge patch over container resource
+// requests from a validated, approved plan.
 //
-// Nothing here is authored by a model. The plan supplies two numbers already
-// resolved against evidence; this package decides where they go and writes the
-// document itself, so there is no string from the model to interpret.
+// The document is constructed here, not authored by a model: the plan supplies
+// two numbers already resolved against evidence.
 //
-// A contract limit, stated up front: plan.Plan proposes requests for a
-// workload, not for a container, and Burn does not collect container-level
-// requests at all — container_level_requests is one of the prerequisites every
-// plan must declare uncollected. A workload with two containers therefore has
-// no unambiguous reading, and this package refuses that case rather than
-// choosing. See ErrAmbiguousContainer.
+// Contract limit: a plan proposes requests for a workload, not a container, and
+// Burn does not collect container-level requests. A workload with two
+// containers has no unambiguous reading and is refused. See
+// ErrAmbiguousContainer.
 package patch
 
 import (
@@ -26,8 +23,7 @@ import (
 )
 
 var (
-	// ErrAmbiguousContainer is the contract limit above: the plan cannot say
-	// which container it means.
+	// ErrAmbiguousContainer means the plan cannot say which container it means.
 	ErrAmbiguousContainer = fmt.Errorf("ambiguous container target")
 	// ErrNotAuthorized means the approval does not cover these inputs.
 	ErrNotAuthorized = fmt.Errorf("not authorized")
@@ -37,9 +33,9 @@ var (
 	ErrUnsupported = fmt.Errorf("unsupported")
 )
 
-// Request is everything needed to write a patch, and nothing else. Each field
-// is already trusted: the plan was validated, the approval was granted against
-// it, and the pre-change state was recorded with the run.
+// Request is everything needed to write a patch. Each field is already
+// trusted: the plan was validated, the approval granted against it, and the
+// pre-change state recorded with the run.
 type Request struct {
 	Plan     *plan.Plan
 	Approval *policy.Approval
@@ -53,9 +49,8 @@ type Patch struct {
 	Document []byte
 	// Container is the one container the change applies to.
 	Container string
-	// Target is the object the patch was written for, including the resource
-	// version it was written against. A later applier re-reads and refuses on
-	// a mismatch; this package does not apply anything.
+	// Target includes the resource version the patch was written against. A later
+	// applier re-reads and refuses on a mismatch; nothing is applied here.
 	Target state.TargetRef
 	// PreState is what the container held before, carried so a revert has the
 	// values without re-reading a cluster that may have moved on.
@@ -63,15 +58,13 @@ type Patch struct {
 	Changed  []string
 }
 
-// Generate writes the patch. It is deterministic: the same Request produces
-// byte-identical output, because the document is built from sorted, typed
-// fields and marshalled by encoding/json rather than assembled as text.
+// Generate is deterministic: the same Request produces byte-identical output,
+// because the document is typed and marshalled rather than assembled as text.
 func Generate(req Request) (*Patch, error) {
 	if req.Plan == nil {
 		return nil, fmt.Errorf("%w: no plan", ErrUnsupported)
 	}
-	// Authority first. A patch for a plan nobody approved, or for a different
-	// object, is not written at all.
+	// A patch for an unapproved plan, or a different object, is not written.
 	if err := req.Approval.Covers(req.Plan, req.Target.UID, req.Now); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotAuthorized, err)
 	}
@@ -104,9 +97,8 @@ func Generate(req Request) (*Patch, error) {
 		return nil, err
 	}
 
-	// Only requests, only on the one container. Limits, replicas, images,
-	// environment, security context and everything else are absent from the
-	// document, so a strategic merge leaves them as they are.
+	// Only requests, only on the one container. Everything else is absent from
+	// the document, so a strategic merge leaves it alone.
 	doc := map[string]any{
 		"spec": map[string]any{
 			"template": map[string]any{
@@ -143,15 +135,13 @@ func Generate(req Request) (*Patch, error) {
 	return p, nil
 }
 
-// Requests renders one of a plan's resource blocks as Kubernetes quantities,
-// exactly as Generate writes the proposed one. It is exported so the execution
-// boundary binds the patch to the validated plan through one conversion rather
-// than a second implementation of it.
+// Requests renders a plan's resource block as Kubernetes quantities, exactly as
+// Generate writes the proposed one. It is exported so the execution boundary
+// uses this one conversion rather than a second implementation.
 //
-// A resource the block does not state is absent from the map, not set to zero:
-// absent means leave it alone to a strategic merge, and zero would mean
-// request nothing. changed is ordered cpu, memory, so the result is
-// deterministic.
+// A resource the block does not state is absent from the map, not zero: absent
+// leaves it alone to a strategic merge, zero would request nothing. changed is
+// ordered cpu, memory.
 func Requests(r plan.Resources) (map[string]string, []string, error) {
 	requests := map[string]string{}
 	var changed []string
@@ -192,17 +182,16 @@ func requestedQuantities(p *plan.Plan) (map[string]any, []string, error) {
 	return requests, changed, nil
 }
 
-// milliQuantity renders CPU the way Kubernetes writes it. The plan carries a
-// float because evidence does; a request is a quantity, and rounding has to
-// happen somewhere explicit rather than inside a formatter.
+// milliQuantity renders CPU as Kubernetes writes it. The plan carries a float
+// because evidence does, so rounding happens here rather than in a formatter.
 func milliQuantity(amount float64, name string) (string, error) {
 	if err := usable(amount, name); err != nil {
 		return "", err
 	}
 	milli := int64(amount + 0.5)
 	if float64(milli) != amount && amount-float64(int64(amount)) != 0 {
-		// A fractional millicore is not expressible. Refusing is safer than
-		// rounding silently into a different request than the plan priced.
+		// A fractional millicore is not expressible; rounding would change the
+		// request the plan priced.
 		return "", fmt.Errorf("%w: %s request %v is not a whole number of millicores", ErrUnsupported, name, amount)
 	}
 	return resource.NewMilliQuantity(milli, resource.DecimalSI).String(), nil
@@ -231,9 +220,8 @@ func usable(amount float64, name string) error {
 	return nil
 }
 
-// verify reads the document back and checks it says what the plan said. It is
-// cheap and it catches the class of mistake that matters most here: a patch
-// that is well-formed and wrong.
+// verify reads the document back and checks it says what the plan said: it
+// catches a patch that is well-formed and wrong.
 func (p *Patch) verify(pl *plan.Plan) error {
 	var doc struct {
 		Spec struct {
@@ -276,7 +264,7 @@ func (p *Patch) verify(pl *plan.Plan) error {
 		}
 	}
 
-	// And the values are the plan's own, re-derived rather than trusted.
+	// Values are re-derived from the plan rather than trusted.
 	if v := pl.Proposed.CPUMillicores; v != nil {
 		q, err := milliQuantity(v.Amount, "cpu")
 		if err != nil || cs[0].Resources.Requests["cpu"] != q {

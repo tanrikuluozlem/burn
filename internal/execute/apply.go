@@ -13,20 +13,15 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/state"
 )
 
-// maxDepth bounds the nesting a document may have. The manifest comes from
-// the operator's own repository, so this is not a defence against an attacker;
-// it stops a pathological file turning a recursive walk into a stack
-// overflow.
+// maxDepth bounds document nesting. The manifest is the operator's own, so this
+// is not an attacker defence: it stops a pathological file overflowing the
+// stack.
 const maxDepth = 100
 
-// decode reads a JSON document the way Burn has to read one it will write
-// back.
-//
-// UseNumber keeps every number as the text the file holds: a default decode
-// into map[string]any turns them all into float64, silently rewriting any
-// integer a float64 cannot hold exactly. Duplicate keys and trailing content
-// are refused rather than resolved, because encoding/json keeps the last key
-// without complaint and a file holding two documents has no single meaning.
+// decode reads a JSON document Burn will write back. UseNumber keeps numbers as
+// the file's own text, because a default decode to float64 silently rewrites
+// integers it cannot hold. Duplicate keys and trailing content are refused: the
+// last key would win silently, and two documents have no single meaning.
 func decode(data []byte, what string) (map[string]any, error) {
 	if err := noDuplicateKeys(data); err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrNotEligible, what, err)
@@ -96,10 +91,9 @@ func where(path string) string {
 	return strings.TrimPrefix(path, ".")
 }
 
-// quantityOf reads one request from a manifest's request map. Absent,
-// explicitly zero and positive are three different states: Kubernetes treats
-// absent and zero as different instructions, and an int64 cannot carry the
-// difference.
+// quantityOf reads one request from a manifest's request map. Absent, zero and
+// positive are three states: Kubernetes treats absent and zero as different
+// instructions, which an int64 cannot carry.
 func quantityOf(requests map[string]any, name string) (state.ResourceValue, resource.Quantity, error) {
 	raw, ok := requests[name]
 	if !ok || raw == nil {
@@ -139,12 +133,9 @@ func sameQuantity(a, b state.ResourceValue) (bool, error) {
 }
 
 // planDelta states what the operation changes, taken from the approved patch
-// and bound to the plan policy actually evaluated.
-//
-// Policy, the approval and the saving estimate are about the plan, while the
-// bytes written come from the patch, so the two must be bound. The comparison
-// is semantic and the rendering is patch.Requests, the conversion
-// patch.Generate writes with.
+// and bound to the plan policy evaluated. Policy, approval and the saving
+// estimate are about the plan while the bytes come from the patch, so the two
+// must be bound. Comparison is semantic, rendered through patch.Requests.
 func planDelta(r *state.Run, op Operation) (state.ResourceDelta, error) {
 	var d state.ResourceDelta
 
@@ -210,11 +201,10 @@ func planDelta(r *state.Run, op Operation) (state.ResourceDelta, error) {
 // expectedFrom states the pre-change values the plan was built against.
 //
 // The plan's Current comes from live workload evidence; the manifest is the
-// authorized source. They can legitimately differ — admission defaulting, a
-// field the manifest omits — so Burn fails closed rather than treating the
-// difference as an authorized change. It renders through patch.Requests, so a
-// figure that cannot be expressed as a request is refused rather than
-// truncated.
+// authorized source. They can legitimately differ — admission defaulting, an
+// omitted field — so Burn fails closed rather than treating the difference as
+// authorized. Rendering through patch.Requests refuses a figure that cannot be
+// expressed as a request.
 func expectedFrom(p *plan.Plan, resourceName string) (state.ResourceValue, error) {
 	current, _, err := patch.Requests(p.Current)
 	if err != nil {
@@ -231,11 +221,9 @@ func expectedFrom(p *plan.Plan, resourceName string) (state.ResourceValue, error
 	return state.ResourceValue{Present: true, Quantity: q}, nil
 }
 
-// Apply validates the whole change and returns the new manifest. It writes
-// nothing.
-//
-// delta is filled in with the pre-change values the manifest actually holds,
-// so the caller persists what was there rather than what it hoped was there.
+// Apply validates the whole change and returns the new manifest; it writes
+// nothing. delta is filled with the pre-change values the manifest actually
+// holds, so the caller persists what was there.
 func Apply(manifest []byte, op Operation, p *plan.Plan, delta *state.ResourceDelta) ([]byte, error) {
 	if looksLikeYAML(manifest) {
 		return nil, fmt.Errorf("%w: %s is YAML; Burn writes JSON manifests only, because rewriting YAML "+
@@ -438,17 +426,13 @@ func looksLikeYAML(b []byte) bool {
 	return trimmed != "" && !strings.HasPrefix(trimmed, "{")
 }
 
-// ApplyRestore validates the whole restoration and returns the new manifest.
-// It writes nothing.
+// ApplyRestore validates the whole restoration and returns the new manifest; it
+// writes nothing.
 //
-// Only the resources the forward operation changed are touched, and the values
-// come from its immutable record of what the source manifest held, never from
-// the live workload or the plan. Absence is restored as absence: a key the
-// manifest did not have is deleted rather than written as zero, which is a
-// different instruction to Kubernetes.
-//
-// The manifest must still hold what the forward operation wrote, or somebody
-// else has changed that resource since.
+// Only the resources the forward operation changed are touched, with values from
+// its immutable record, never from the live workload or the plan. Absence is
+// restored as absence: a key the manifest lacked is deleted rather than written
+// as zero. The manifest must still hold what the forward operation wrote.
 func ApplyRestore(manifest []byte, op RollbackOperation) ([]byte, error) {
 	if looksLikeYAML(manifest) {
 		return nil, fmt.Errorf("%w: %s is YAML; Burn writes JSON manifests only", ErrNotEligible, op.Source.Path)

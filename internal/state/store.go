@@ -31,16 +31,15 @@ type Store interface {
 	// ownership and without touching anything an owner wrote.
 	Observe(id string, seen OperationSeen, obs Observation) (*Run, error)
 
-	// ClaimRollback, UpdateRollbackOwned and ObserveRollback are the same
-	// three paths for the rollback's own record. Separate methods rather
-	// than a parameter, so a caller holding the forward claim cannot reach
-	// this record by passing a flag.
+	// ClaimRollback, UpdateRollbackOwned and ObserveRollback are the same three
+	// paths for the rollback's record. Separate methods, not a parameter, so a
+	// forward claim cannot reach it by passing a flag.
 	ClaimRollback(id string, build func(*Run) (AuthorizedRollback, error)) (*Run, error)
 	UpdateRollbackOwned(id, claimID string, change func(*Run) error) (*Run, error)
 	ObserveRollback(id string, seen OperationSeen, obs Observation) (*Run, error)
-	// SettleRollback records one lifecycle fact established from read-only
-	// evidence. It is not an owner write: seen names the record the evidence
-	// was taken against, and a record that has moved since refuses it.
+	// SettleRollback records one lifecycle fact from read-only evidence. Not an
+	// owner write: seen names the record the evidence was taken against, and a
+	// record that has moved refuses it.
 	SettleRollback(id string, seen OperationSeen, change func(*Run) error) (*Run, error)
 	List() ([]string, error)
 }
@@ -73,9 +72,7 @@ const (
 	lockFile = "run.lock"
 )
 
-// DirStore keeps one directory per run under a root.
-//
-// Assumptions the safety of execution rests on:
+// DirStore keeps one directory per run under a root. Execution safety rests on:
 //   - the state root is on a POSIX filesystem where O_EXCL create and rename
 //     within one directory are atomic. True of local disks and most network
 //     filesystems, not reliably true of some NFS configurations;
@@ -139,9 +136,8 @@ func (s *DirStore) Create(r *Run) error {
 		if !os.IsExist(err) {
 			return fmt.Errorf("create run directory: %w", err)
 		}
-		// The directory alone is not a run. A Create interrupted between the
-		// directory and the first record would otherwise be unreachable: Create
-		// would call it a duplicate and Load would call it missing.
+		// The directory alone is not a run: an interrupted Create would otherwise be
+		// unreachable, duplicate to Create and missing to Load.
 		switch _, err := s.read(dir, r.ID); {
 		case err == nil:
 			return fmt.Errorf("%w: %s", ErrExists, r.ID)
@@ -161,10 +157,7 @@ func (s *DirStore) Load(id string) (*Run, error) {
 }
 
 // mode is what a change may do; slot is which of a run's two external
-// operations it may do it to. A generic update is for the parts of a run that
-// have nothing to do with an external operation; a claim brings one into
-// existence; an owner write records remote work; an observation records what a
-// read-only reconciliation saw. A forward owner is not a rollback owner.
+// operations it may do it to. A forward owner is not a rollback owner.
 type mode int
 
 const (
@@ -172,10 +165,9 @@ const (
 	modeClaim
 	modeOwner
 	modeObserver
-	// modeSettle records a lifecycle fact established from read-only
-	// evidence. It may move the status forward along the rollback order and
-	// record the evidence behind it; it may not touch a commit, a pull
-	// request, the completed steps or an observation.
+	// modeSettle may move the status forward along the rollback order and record
+	// the evidence behind it; it may not touch a commit, pull request, completed
+	// step or observation.
 	modeSettle
 )
 
@@ -209,11 +201,10 @@ func (w writer) String() string {
 	return "a generic update"
 }
 
-// Update is the generic write. A callback may change the mutable parts of a
-// run; it may not create an operation or a rollback, alter one that exists,
-// touch either one's progress or observation, rewrite history, or move the
-// phase by assigning to it. Those are checked here rather than trusted to
-// callers.
+// Update is the generic write. A callback may change a run's mutable parts; it
+// may not create or alter an operation or rollback, touch progress or an
+// observation, rewrite history, or assign the phase. Checked here, not trusted
+// to callers.
 func (s *DirStore) Update(id string, change func(*Run) error) (*Run, error) {
 	return s.apply(id, writer{modeGeneric, slotForward}, change)
 }
@@ -238,9 +229,8 @@ func snapRecord(auth string, p *Progress) recordSnap {
 	return snap
 }
 
-// before is what a record looked like when the callback was handed it. The
-// comparisons afterwards are what make the invariants properties of the store
-// rather than of what a caller chooses to do.
+// before is the record as handed to the callback; the comparisons afterwards
+// make the invariants properties of the store, not of the caller.
 type before struct {
 	phase    Phase
 	history  []Transition
@@ -254,8 +244,8 @@ type before struct {
 	fwd  recordSnap
 	back recordSnap
 	// settlement covers the rollback's lifecycle evidence, which neither
-	// fingerprint covers. evidence and mergedAt are kept whole so an
-	// append-only chain can be checked rather than merely a change detected.
+	// fingerprint does. evidence and mergedAt are kept whole so the chain can be
+	// checked as append-only, not merely as changed.
 	settlement string
 	evidence   []SettlementEvidence
 	mergedAt   time.Time
@@ -303,9 +293,8 @@ func (b before) check(r *Run, id string, w writer) error {
 		return fmt.Errorf("%w: run %s: the target is fixed when the run is recorded", ErrImmutable, id)
 	}
 
-	// Execution identity is an approval plus the operation it is bound to.
-	// Letting an approval move under a live operation would let a second
-	// approval adopt work the first one authorized.
+	// Execution identity is an approval plus its bound operation: letting the
+	// approval move would let a second approval adopt the first one's work.
 	if b.fwd.present && fingerprintOf(r.Approval) != b.approval {
 		return fmt.Errorf("%w: run %s: the approval is fixed once an operation is claimed", ErrImmutable, id)
 	}
@@ -343,11 +332,10 @@ func (b before) check(r *Run, id string, w writer) error {
 	return b.checkProgress(r, id)
 }
 
-// checkRecord is the permission boundary for one of the two records.
-//
-// The authorization fingerprint protects what was authorized and says nothing
-// about what has happened, so the mutable half is protected too: a record
-// saying a pull request was opened is acted on whether or not one was.
+// checkRecord is the permission boundary for one of the two records. The
+// authorization fingerprint protects what was authorized and says nothing about
+// what happened, so the mutable half is protected too: a record saying a pull
+// request was opened is acted on whether or not one was.
 func (b before) checkRecord(id string, w writer, this slot, was recordSnap,
 	now *Progress, auth, authWhat, what string, order []string) error {
 
@@ -375,10 +363,9 @@ func (b before) checkRecord(id string, w writer, this slot, was recordSnap,
 		return fmt.Errorf("%w: run %s already holds a %s", ErrClaimed, id, what)
 
 	case !mine || w.mode == modeGeneric:
-		// Either a generic update, which has no business with an external
-		// operation, or one record's owner reaching into the other's. A
-		// forward owner writing the rollback's pull request url would be
-		// indistinguishable on disk from the rollback's owner opening one.
+		// Either a generic update, which has no business with an external operation, or
+		// one record's owner reaching into the other's — indistinguishable on disk
+		// afterwards.
 		if progressMoved {
 			return fmt.Errorf("%w: run %s: %s cannot change the %s's progress; "+
 				"only its own owner records what it did", ErrNotOwner, id, w, what)
@@ -414,11 +401,9 @@ func (b before) checkRecord(id string, w writer, this slot, was recordSnap,
 }
 
 // checkSettlement keeps the evidence chain append-only and the merge moment
-// written once. RollbackRecord.validate checks that the chain is internally
-// coherent; this checks how it got that way, which is a different question: a
-// settlement that rewrote the entry before it, dropped one, or moved the
-// merge could leave a chain that validates perfectly and describes something
-// that never happened.
+// written once. RollbackRecord.validate checks the chain is coherent; this
+// checks how it got that way. A settlement that rewrote, dropped or moved an
+// entry could leave a chain that validates and describes what never happened.
 func (b before) checkSettlement(now *RollbackRecord, id string) error {
 	prior := b.evidence
 	switch {
@@ -453,10 +438,8 @@ func (b before) checkSettlement(now *RollbackRecord, id string) error {
 	return nil
 }
 
-// settledProgress is what a lifecycle settlement may change: the status, and
-// only forwards. What an owner wrote about its remote work is untouchable,
-// because settling establishes what became true afterwards rather than what
-// the owner did.
+// settledProgress is what a settlement may change: the status, forwards only.
+// What an owner wrote about its remote work is untouchable.
 func settledProgress(was Progress, now *Progress, order []string, id, what string) error {
 	switch {
 	case !now.StartedAt.Equal(was.StartedAt):
@@ -480,10 +463,9 @@ func settledProgress(was Progress, now *Progress, order []string, id, what strin
 	return nil
 }
 
-// ownerProgress keeps an owner's record of its own work monotonic. It may add
-// to what is known, never take it back: a completed step cannot be unrecorded
-// or reordered, a status cannot move backwards, and an identity the remote
-// gave cannot be replaced. Recovery reads this record as fact.
+// ownerProgress keeps an owner's record monotonic: a completed step cannot be
+// unrecorded or reordered, a status cannot move backwards, and a remote-given
+// identity cannot be replaced. Recovery reads this record as fact.
 func ownerProgress(was Progress, now *Progress, order []string, id, what string) error {
 	if !now.StartedAt.Equal(was.StartedAt) {
 		return fmt.Errorf("%w: run %s: a %s's start time is fixed when it is claimed",
@@ -518,10 +500,8 @@ func ownerProgress(was Progress, now *Progress, order []string, id, what string)
 	return nil
 }
 
-// checkProgress keeps the phase and the history telling the same story. A
-// callback that assigns r.Phase directly leaves the history behind, and one
-// that edits the history leaves the phase behind, so both are refused: the
-// only way forward is Run.To, which appends the move it makes.
+// checkProgress keeps the phase and history consistent. Assigning r.Phase or
+// editing History directly is refused; Run.To is the only way forward.
 func (b before) checkProgress(r *Run, id string) error {
 	if len(r.History) < len(b.history) {
 		return fmt.Errorf("%w: run %s: history cannot be shortened", ErrInvalidTransition, id)
@@ -581,9 +561,8 @@ func (s *DirStore) apply(id string, w writer, change func(*Run) error) (*Run, er
 	if err := was.check(r, id, w); err != nil {
 		return nil, err
 	}
-	// The revision counts owner writes that moved progress, and only the
-	// store sets it: a caller that bumped it could make a stale observation
-	// look current.
+	// Only the store sets the revision: a caller that bumped it could make a stale
+	// observation look current.
 	if w.mode == modeOwner || w.mode == modeSettle {
 		var snap recordSnap
 		var now *Progress
@@ -609,10 +588,9 @@ func (s *DirStore) apply(id string, w writer, change func(*Run) error) (*Run, er
 // Claim chooses one execution owner and persists the intent before returning.
 // It is the only way an operation comes into existence.
 //
-// The whole check-and-claim runs under the same O_EXCL lock Update uses, so
-// two processes cannot both win, and the record is on disk before Claim
-// returns. The caller mutates remotely only after this returns without error,
-// and proves ownership on every later write.
+// Check-and-claim runs under the same O_EXCL lock Update uses, so two processes
+// cannot both win and the record is on disk before Claim returns. The caller
+// mutates remotely only afterwards, and proves ownership on every later write.
 //
 // Ownership is never transferred on a timer: a run whose owner died stays
 // claimed until an operator reconciles it.
@@ -642,14 +620,12 @@ func (s *DirStore) Claim(id string, build func(*Run) (AuthorizedOperation, error
 
 // Observe records what a read-only reconciliation established.
 //
-// It is deliberately not UpdateOwned with the claim read back off disk. A
-// persisted ClaimID is an identifier, not a secret: anything that can read
-// the record can read it, so using it as proof of ownership would let an
-// observer write as the owner.
+// It is not UpdateOwned with the claim read back off disk: a persisted ClaimID
+// is an identifier, not a secret, so using it as ownership would let an observer
+// write as the owner.
 //
-// What an observation may change is fixed here rather than passed in as a
-// callback: the finding, and nothing else. An observation of a record that
-// has since moved is refused rather than applied late.
+// What it may change is fixed here, not passed as a callback: the finding and
+// nothing else. An observation of a record that has moved is refused.
 func (s *DirStore) Observe(id string, seen OperationSeen, obs Observation) (*Run, error) {
 	return s.observe(id, writer{modeObserver, slotForward}, seen, obs, "operation",
 		func(r *Run) (*Progress, string) {
@@ -687,9 +663,8 @@ func (s *DirStore) observe(id string, w writer, seen OperationSeen, obs Observat
 			return fmt.Errorf("%w: the %s was %q when it was observed and is %q now",
 				ErrStaleObservation, what, seen.Status, p.Status)
 		case p.Revision != seen.Revision:
-			// Progress moves within a status: a branch or a commit recorded
-			// between the moment the observation was taken and the moment it was
-			// written is the case the status cannot see.
+			// Progress moves within a status, so a branch or commit recorded between the
+			// observation and its write is invisible to the status alone.
 			return fmt.Errorf("%w: the %s was at revision %d when it was observed and is at %d now",
 				ErrStaleObservation, what, seen.Revision, p.Revision)
 		case p.Observed != nil && !obs.TakenAt.After(p.Observed.TakenAt):
@@ -705,9 +680,8 @@ func (s *DirStore) observe(id string, w writer, seen OperationSeen, obs Observat
 	})
 }
 
-// UpdateOwned applies a change only for the proven owner. Every write after
-// the claim goes through it, so a stalled owner that wakes up late cannot
-// overwrite a record that has moved on.
+// UpdateOwned applies a change only for the proven owner, so a stalled owner
+// cannot overwrite a record that has moved on.
 func (s *DirStore) UpdateOwned(id, claimID string, change func(*Run) error) (*Run, error) {
 	return s.apply(id, writer{modeOwner, slotForward}, func(r *Run) error {
 		if r.Operation == nil {
@@ -720,9 +694,9 @@ func (s *DirStore) UpdateOwned(id, claimID string, change func(*Run) error) (*Ru
 	})
 }
 
-// ClaimRollback chooses one owner for a run's rollback, exactly as Claim does
-// for the forward operation. It refuses a run that already holds one: a
-// rollback is attempted once. The forward claim confers nothing here.
+// ClaimRollback chooses one owner for a run's rollback, as Claim does for the
+// forward operation. A rollback is attempted once, and the forward claim
+// confers nothing here.
 func (s *DirStore) ClaimRollback(id string, build func(*Run) (AuthorizedRollback, error)) (*Run, error) {
 	return s.apply(id, writer{modeClaim, slotRollback}, func(r *Run) error {
 		if r.Operation == nil {
@@ -748,9 +722,8 @@ func (s *DirStore) ClaimRollback(id string, build func(*Run) (AuthorizedRollback
 				Revision:  1,
 			},
 		}
-		// A run is rolling back from the moment an owner is chosen, not from
-		// the moment a request appears: the claim is the point at which a remote
-		// mutation may be in flight.
+		// A run is rolling back from the claim, not from the request: the claim is when
+		// a remote mutation may be in flight.
 		return r.To(PhaseRollingBack, authorized.ClaimedAt, "rollback claimed by "+authorized.ClaimID)
 	})
 }
@@ -770,9 +743,8 @@ func (s *DirStore) UpdateRollbackOwned(id, claimID string, change func(*Run) err
 	})
 }
 
-// ObserveRollback is Observe's counterpart for the rollback and carries the
-// same rules: an identifier rather than a credential, bound to the revision
-// it was taken against, ordered by when it was taken.
+// ObserveRollback is Observe's counterpart for the rollback, with the same
+// rules.
 func (s *DirStore) ObserveRollback(id string, seen OperationSeen, obs Observation) (*Run, error) {
 	return s.observe(id, writer{modeObserver, slotRollback}, seen, obs, "rollback",
 		func(r *Run) (*Progress, string) {
@@ -785,14 +757,12 @@ func (s *DirStore) ObserveRollback(id string, seen OperationSeen, obs Observatio
 
 // SettleRollback records one lifecycle fact about a rollback.
 //
-// It is not an owner write. The owner is the attempt that created the branch,
-// wrote the commit and opened the request; settling happens afterwards, from
-// observations of a world that attempt no longer touches. Treating it as an
-// owner write would mean reading the claim off the record and presenting it
-// as authority.
+// It is not an owner write: settling happens after the owning attempt, so
+// treating it as one would mean reading the claim off the record and presenting
+// it as authority.
 //
-// seen carries the claim, the status and the revision the evidence was read
-// at, and all three are re-checked inside the lock.
+// seen carries the claim, status and revision the evidence was read at; all
+// three are re-checked inside the lock.
 func (s *DirStore) SettleRollback(id string, seen OperationSeen, change func(*Run) error) (*Run, error) {
 	if seen.ClaimID == "" {
 		return nil, fmt.Errorf("%w: a settlement must name the rollback it was taken against",
@@ -821,9 +791,8 @@ func (s *DirStore) SettleRollback(id string, seen OperationSeen, change func(*Ru
 	})
 }
 
-// NewClaimID returns an identity for one execution attempt. It identifies an
-// owner and is not by itself a fence: the fence is the lock plus the
-// compare-and-set in Claim and UpdateOwned.
+// NewClaimID identifies one execution attempt. It is not a fence: the fence is
+// the lock plus the compare-and-set in Claim and UpdateOwned.
 func NewClaimID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -856,9 +825,8 @@ func (s *DirStore) lock(dir, id string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
 	if err != nil {
 		if os.IsExist(err) {
-			// Naming the holder is the entire recovery mechanism: Burn has no
-			// liveness signal for another process. A lock left behind by a killed
-			// process is removed by hand.
+			// Burn has no liveness signal for the holder, so a lock left by a killed
+			// process must be removed by hand.
 			held, _ := os.ReadFile(path)
 			return nil, fmt.Errorf("%w: %s (held by %s; remove %s by hand if that process is gone)",
 				ErrLocked, id, strings.TrimSpace(string(held)), path)
@@ -875,8 +843,8 @@ func (s *DirStore) lock(dir, id string) (func(), error) {
 }
 
 // write replaces the record atomically. The temporary file is created in the
-// run's own directory so the rename stays on one filesystem, and the rename
-// is what makes a crash mid-write leave the previous record intact.
+// run's own directory so the rename stays on one filesystem, which is what
+// leaves the previous record intact after a crash mid-write.
 func (s *DirStore) write(dir string, r *Run) error {
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -911,10 +879,9 @@ func (s *DirStore) write(dir string, r *Run) error {
 		return fmt.Errorf("replace record: %w", err)
 	}
 
-	// Rename is atomic for a reader but not durable, so the directory is
-	// flushed too. What that buys is bounded: on a device that lies about
-	// flushing, a crash can still leave the previous record in place. The
-	// guarantee is old or new, not that nothing is ever lost.
+	// Rename is atomic for a reader but not durable, so the directory is flushed
+	// too. The guarantee is old record or new, not that the new one survives: if
+	// the device does not honour the flush, a crash can leave the previous record.
 	return syncDir(dir)
 }
 
@@ -948,9 +915,9 @@ func (s *DirStore) read(dir, id string) (*Run, error) {
 		return nil, fmt.Errorf("run %s is not readable: %w", id, err)
 	}
 	if probe.SchemaVersion != SchemaVersion {
-		// Refused and left exactly where it is. Burn does not migrate, reinterpret
-		// or delete an execution record: filling in what an older one does not say
-		// would be inventing evidence about a production change.
+		// Refused and left in place. Burn never migrates, reinterprets or deletes an
+		// execution record: filling in what an older one omits would invent evidence
+		// about a production change.
 		return nil, fmt.Errorf("run %s was written at state schema %d and this build reads %d; "+
 			"the record is left unchanged on disk, not migrated",
 			id, probe.SchemaVersion, SchemaVersion)

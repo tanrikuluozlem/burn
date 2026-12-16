@@ -347,13 +347,11 @@ func TestReconcileUsesThePersistedDestination(t *testing.T) {
 	var _ func(context.Context, Provider, state.Store, string, Clock) (*Reconciliation, error) = Reconcile
 }
 
-// A changed-file list that may be truncated cannot establish that a
-// request changes nothing else.
-//
-// GitHub caps the list at 3000 entries and caps it silently, so a truncated
-// list containing only the authorized path is byte-for-byte what a clean
-// request looks like. The provider says whether it could establish the whole
-// list; reconciliation refuses to attribute without that.
+// A changed-file list that may be truncated cannot establish that a request
+// changes nothing else. GitHub caps the list at 3000 entries silently, so a
+// truncated list containing only the authorized path is byte-for-byte what a
+// clean request looks like. The provider says whether it could establish the
+// whole list; reconciliation refuses to attribute without that.
 func TestATruncatedChangedFileListIsNotVerified(t *testing.T) {
 	r, store, s, pr := dispatched(t)
 	s.mutatePR(r.Operation.Authorized.Head, func(p *PullRequest) {

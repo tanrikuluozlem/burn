@@ -1,19 +1,14 @@
-// Package workload is the production implementation of rollout.Reader.
+// Package workload implements rollout.Reader against the apps/v1 API.
 //
-// It reads three kinds from the apps/v1 API and maps them onto the shape the
-// accepted rollout contract expects. It reads; it never writes, it never
-// watches, and it adds no deployment requirement: Burn stays agentless.
+// It reads only: no writes, no watches, no deployment requirement.
 //
-// The three kinds spell the same ideas with different field names and
-// different meanings, and the one mistake this package exists to avoid is
-// treating a status counter as a desired count. k8s.io/api v0.37.3 is
-// explicit: DeploymentSpec.Replicas is "Number of desired pods", while
-// DeploymentStatus.Replicas is the "Total number of non-terminating pods
-// targeted by this deployment", which during a rollout counts the old ones
-// too.
+// A status counter is never a desired count: k8s.io/api v0.37.3 defines
+// DeploymentSpec.Replicas as "Number of desired pods" and
+// DeploymentStatus.Replicas as the "Total number of non-terminating pods
+// targeted by this deployment", which during a rollout counts the old ones too.
 //
-// Field meanings verified against k8s.io/api v0.37.3 apps/v1 — the module
-// this build pins — read from the local module cache on 2026-12-14.
+// Field meanings verified against k8s.io/api v0.37.3 apps/v1, the pinned
+// module, on 2026-12-14.
 package workload
 
 import (
@@ -30,18 +25,14 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/state"
 )
 
-// Reader reads workloads through a Kubernetes client.
-//
-// The client is supplied by the command boundary and is the trust anchor: a
-// verification is only as trustworthy as the Reader that produced it, and
-// nothing in Burn authenticates a Reader.
+// Reader reads workloads through a Kubernetes client. The client comes from the
+// command boundary and is the trust anchor: nothing in Burn authenticates a
+// Reader, so a verification is only as trustworthy as the client behind it.
 type Reader struct {
 	client kubernetes.Interface
 }
 
-// New builds a Reader from an already-configured client.
-//
-// It takes the interface rather than a kubeconfig path so the command
+// New takes the client interface rather than a kubeconfig path, so the command
 // boundary owns credential loading.
 func New(client kubernetes.Interface) (*Reader, error) {
 	if client == nil {
@@ -50,12 +41,9 @@ func New(client kubernetes.Interface) (*Reader, error) {
 	return &Reader{client: client}, nil
 }
 
-// ReadWorkload reads one object and maps it.
-//
-// A workload that is not there is (nil, nil): the rollout contract reads that
-// as "not found", which is an answer, where an error would be a failure to
-// ask. Every other failure is an error, because a failure to read is not
-// evidence about the workload.
+// ReadWorkload reads one object and maps it. A missing workload is (nil, nil),
+// which the rollout contract reads as "not found" — an answer. Every other
+// failure is an error: a failed read is not evidence about the workload.
 func (r *Reader) ReadWorkload(ctx context.Context, ref state.TargetRef) (*rollout.Workload, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, fmt.Errorf("read workload: %w", err)
@@ -84,9 +72,8 @@ func (r *Reader) ReadWorkload(ctx context.Context, ref state.TargetRef) (*rollou
 		}
 		return fromDaemonSet(d), nil
 	}
-	// An unsupported kind is reported as a workload the rollout package will
-	// decline to interpret, rather than as a read failure: the object may
-	// well exist and Burn simply does not know how its rollouts finish.
+	// An unsupported kind is not a read failure: the object may exist, but this
+	// package cannot interpret its rollout.
 	return &rollout.Workload{Kind: ref.Kind, Namespace: ref.Namespace, Name: ref.Name, UID: ref.UID}, nil
 }
 
@@ -109,13 +96,11 @@ func meta(m metav1.ObjectMeta, kind string) rollout.Workload {
 }
 
 // containers maps the pod template's containers, which is what a manifest
-// change produces and what verification compares against. The running pods
-// are deliberately not read: they lag the spec, and the question is whether
-// the controller is converging on the right one.
+// change produces and what verification compares against. Running pods are not
+// read: they lag the spec.
 //
-// Presence is preserved. A request that is not set is absent from the map
-// rather than present and zero, because Kubernetes treats those as different
-// instructions and the accepted contract turns on the difference.
+// Presence is preserved. An unset request is absent from the map rather than
+// zero, because Kubernetes treats those as different instructions.
 func containers(spec corev1.PodSpec) []rollout.Container {
 	out := make([]rollout.Container, 0, len(spec.Containers))
 	for _, c := range spec.Containers {
@@ -123,8 +108,8 @@ func containers(spec corev1.PodSpec) []rollout.Container {
 		if len(c.Resources.Requests) > 0 {
 			mapped.Requests = make(map[string]string, len(c.Resources.Requests))
 			for name, q := range c.Resources.Requests {
-				// Quantity.String is the canonical rendering; the accepted comparison is
-				// semantic, so a rewritten spelling is not a difference.
+				// Quantity.String is the canonical rendering; comparison is semantic, so a
+				// rewritten spelling is not a difference.
 				mapped.Requests[string(name)] = q.String()
 			}
 		}
@@ -170,8 +155,8 @@ func fromStatefulSet(s *appsv1.StatefulSet) *rollout.Workload {
 	w.DesiredReplicas = s.Spec.Replicas
 	w.MinReadySeconds = s.Spec.MinReadySeconds
 	w.UpdateStrategy = string(s.Spec.UpdateStrategy.Type)
-	// Partition is only meaningful under a rolling update, and it is the
-	// thing that makes a finished rollout a deliberate canary.
+	// Partition is meaningful only under a rolling update, where it makes a
+	// finished rollout a deliberate canary.
 	if ru := s.Spec.UpdateStrategy.RollingUpdate; ru != nil {
 		w.Partition = ru.Partition
 	}
@@ -201,9 +186,8 @@ func fromDaemonSet(d *appsv1.DaemonSet) *rollout.Workload {
 	w.UpdateStrategy = string(d.Spec.UpdateStrategy.Type)
 	w.Containers = containers(d.Spec.Template.Spec)
 
-	// A DaemonSet has no spec.replicas: how many pods it wants is a function
-	// of the nodes it selects, and the controller reports that as
-	// desiredNumberScheduled. DesiredReplicas stays nil on purpose.
+	// A DaemonSet has no spec.replicas; the controller reports
+	// desiredNumberScheduled instead, so DesiredReplicas stays nil.
 	w.ObservedGeneration = d.Status.ObservedGeneration
 	w.DesiredNumberScheduled = d.Status.DesiredNumberScheduled
 	w.CurrentNumberScheduled = d.Status.CurrentNumberScheduled

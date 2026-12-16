@@ -19,13 +19,10 @@ import (
 // undone and still have nobody's permission to undo it.
 var ErrNotAuthorized = fmt.Errorf("%w: no rollback authorization", ErrNotEligible)
 
-// RollbackOperation is the concrete external action a rollback approval
-// authorises: put these recorded values back, undoing exactly that forward
-// operation.
-//
-// It carries no patch. A rollback is the forward operation's own immutable
-// record of what the source held before it wrote, so there is nothing for a
-// model or an operator to author.
+// RollbackOperation is the external action a rollback approval authorises:
+// restore the recorded values, undoing exactly that forward operation. It
+// carries no patch — the values come from the forward operation's immutable
+// record, so there is nothing to author.
 type RollbackOperation struct {
 	Source    gitops.Source
 	Target    state.TargetRef
@@ -65,11 +62,9 @@ func (o RollbackOperation) Digest() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// RollbackBranchName is the head branch for a run's rollback, a sibling of
-// the forward branch rather than a child. Git uses the filesystem for ref
-// storage, so refs/heads/burn/<id> and refs/heads/burn/<id>/revert cannot both
-// exist; burn/revert/<id> has no such conflict, because a run id is a
-// 64-character hash and can never be the literal "revert".
+// RollbackBranchName is a sibling of the forward branch, not a child: Git
+// stores refs as files, so refs/heads/burn/<id> and burn/<id>/revert cannot both
+// exist. A run id is a 64-character hash and can never be "revert".
 func RollbackBranchName(runID string) string { return "burn/revert/" + runID }
 
 // UndoOf builds the rollback that reverses a run's forward operation, so the
@@ -92,10 +87,9 @@ func UndoOf(r *state.Run) (RollbackOperation, error) {
 	}, nil
 }
 
-// RollbackPreflight re-checks every precondition for undoing a change,
-// immediately before the rollback is dispatched. It is a separate gate from
-// Preflight because it asks a separate question, needing its own operator
-// decision, policy evaluation and expiry.
+// RollbackPreflight re-checks every precondition immediately before the
+// rollback is dispatched. It is separate from Preflight because undoing needs
+// its own operator decision, policy evaluation and expiry.
 type RollbackPreflight struct {
 	Run       *state.Run
 	Policy    policy.Config
@@ -139,10 +133,9 @@ func (p RollbackPreflight) Check() error {
 			patch.ErrAmbiguousContainer, r.Target, len(r.PreState))
 	}
 
-	// Identity is the UID and only the UID. The resource version is
-	// deliberately not compared against the one the run was built at: a
-	// successful forward rollout moves it, so requiring it to be unchanged
-	// would make a rollback impossible in exactly the case it is for.
+	// Identity is the UID only. The resource version is not compared: a successful
+	// forward rollout moves it, so requiring it unchanged would make a rollback
+	// impossible exactly when it is needed.
 	if !r.Target.SameObject(p.Current) {
 		return fmt.Errorf("%w: %s is no longer the object the change was written against; it was "+
 			"replaced (uid %s is now %s)", ErrNotEligible, r.Target, r.Target.UID, p.Current.UID)
@@ -160,18 +153,14 @@ func (p RollbackPreflight) Check() error {
 			p.Current.ResourceVersion)
 	}
 
-	// EvaluateRollback judges the workload as it stands now — namespace,
-	// kind, replicas, disruption budget, autoscaler — and does not consult
-	// the plan. The forward plan's reduction cap is about reducing requests
-	// and says nothing about putting them back.
+	// EvaluateRollback judges the workload as it stands now and does not consult
+	// the plan: the forward reduction cap says nothing about restoring requests.
 	if d := policy.EvaluateRollback(p.Policy, p.Subject); !d.Allowed {
 		return fmt.Errorf("%w: %s", ErrNotEligible, d.Error())
 	}
 
-	// The source holding the forward values is not proof that this operation
-	// put them there: somebody could have written the same numbers by hand.
-	// Delivery by this run is established by its own pull request having been
-	// observed merged.
+	// The source holding the forward values is not proof this operation put them
+	// there; delivery is established by this run's own request observed merged.
 	if err := delivered(r); err != nil {
 		return err
 	}
@@ -209,9 +198,8 @@ func (p RollbackPreflight) Check() error {
 }
 
 // delivered refuses a rollback of a change nothing establishes this run made.
-// It reads the persisted reconciliation of the forward request: a merged
-// request from this run's own branch, at its own commit, is what attributes
-// the values now in the source to this operation.
+// A merged request from this run's own branch, at its own commit, is what
+// attributes the source's current values to this operation.
 func delivered(r *state.Run) error {
 	o := r.Operation.Observed
 	switch {
@@ -280,12 +268,12 @@ func reverses(back, fwd state.ResourceDelta) error {
 
 // Rollback restores the authorized values and opens a pull request for them.
 //
-// It is the forward dispatch's shape: the authorization gate runs against the
+// It has the forward dispatch's shape: the authorization gate runs against the
 // authoritative record and again inside the claim, the whole change is
 // validated before anything remote is touched, and every completed step is
-// written down before the next is attempted. What differs is what is
-// authorized — a second approval, digest and branch, and values from the
-// forward operation's own record rather than from a plan.
+// written down before the next is attempted. What differs is what is authorized
+// — a second approval, digest and branch, and values from the forward
+// operation's own record rather than from a plan.
 //
 // It does not merge, close the forward request, resume, retry or adopt.
 func Rollback(ctx context.Context, pr Provider, store state.Store, pf RollbackPreflight, now Clock) (*state.RollbackRecord, error) {
@@ -460,22 +448,17 @@ func revertBody(r *state.Run, auth state.AuthorizedRollback) string {
 		auth.Container, auth.BaseCommit, auth.Restore.Changed)
 }
 
-// Settle records one more fact about a rollback, and only one.
+// Settle records one more fact about a rollback, and only one. A rollback moves
+// claimed -> proposed -> merged -> restored -> complete and each step is
+// established separately: a merged revert request is not a restored workload.
 //
-// A rollback moves claimed -> proposed -> merged -> restored -> complete, and
-// each step is established separately: a merged revert request is not a
-// restored workload.
-//
-// No evidence is accepted from the caller. The merge comes from the
-// observation ReconcileRollback persisted; the restoration comes from
-// rollout.Verify, which Settle calls itself against an expectation derived
-// from the persisted authorization. The restoration must have been observed
-// after the merge, carry this rollback's own expectation fingerprint, and not
-// be dated in the future, and the whole decision is recomputed inside the
-// store's settlement transaction.
-//
-// It is not an owner write: settling is a later act, on evidence about a world
-// the owner no longer touches.
+// No evidence is accepted from the caller. The merge comes from the observation
+// ReconcileRollback persisted; the restoration comes from rollout.Verify, which
+// Settle calls itself against an expectation derived from the persisted
+// authorization. The restoration must have been observed after the merge, carry
+// this rollback's own expectation fingerprint and not be dated in the future,
+// and the whole decision is recomputed inside the store's settlement
+// transaction. It is not an owner write.
 func Settle(ctx context.Context, store state.Store, runID string,
 	reader rollout.Reader, now Clock) (*state.RollbackRecord, error) {
 

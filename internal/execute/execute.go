@@ -1,12 +1,11 @@
 // Package execute turns an approved plan into a pull request against the
-// repository that defines the workload, and nothing else. Burn never merges
-// its own pull request, and nothing here mutates Kubernetes.
+// repository that defines the workload. Burn never merges its own pull request,
+// and nothing here mutates Kubernetes.
 //
-// ADR-001 makes the repository mapping explicit, ADR-003 creates pull requests
-// through the GitHub REST API rather than cloning, and ADR-007 keeps execution
-// in a separate command so the Git token never reaches the analysis path.
-//
-// Order of operations:
+// Three decisions shape it: the repository mapping is explicit rather than
+// discovered; pull requests go through the GitHub REST API rather than a clone;
+// and execution belongs to its own command so the Git token need never reach
+// the analysis path. The separate execution command is not yet wired.
 //
 //	authorize -> read the source (no mutation) -> validate the whole change
 //	-> persist the claim and the authorization -> mutate -> record under the claim
@@ -60,21 +59,17 @@ type PullRequest struct {
 	// Files are the paths the request changes. A request touching the right path
 	// and something else is not this operation.
 	Files []string
-	// FilesComplete says Files is the whole list.
-	//
-	// GitHub's list-pull-request-files endpoint returns at most 3000 files and
-	// caps silently (docs.github.com/en/rest/pulls/pulls, read 2026-12-14). A
-	// truncated list holding only the authorized path looks exactly like a
-	// request that changes only that path, and attribution turns on telling
-	// them apart, so a provider that cannot establish the whole list leaves
-	// this false.
+	// FilesComplete says Files is the whole list. The endpoint caps at 3000 files
+	// silently (docs.github.com/en/rest/pulls/pulls, read 2026-12-14), and a
+	// truncated list holding only the authorized path is indistinguishable from a
+	// clean one, so a provider that cannot establish the whole list leaves this
+	// false.
 	FilesComplete bool
 }
 
-// Diff is what the host says differs between two commits, for establishing
-// before a pull request is proposed that the branch holds exactly the commit
-// Burn wrote, on the authorized parent, touching the authorized path. None of
-// it is recorded in a run.
+// Diff establishes, before a pull request is proposed, that the branch holds
+// exactly the commit Burn wrote, on the authorized parent, touching the
+// authorized path. None of it is recorded in a run.
 type Diff struct {
 	Status string
 	// AheadBy and BehindBy: a branch Burn created and committed to once is
@@ -109,10 +104,8 @@ type File struct {
 	CommitSHA string
 }
 
-// Provider is the Git host, an interface so every test in this package runs
-// against a local scripted implementation. Credentials belong to the
-// implementation: nothing here reads a token, logs one, or puts one in a run
-// record.
+// Provider is the Git host. Credentials belong to the implementation: nothing
+// here reads a token, logs one, or puts one in a run record.
 type Provider interface {
 	ReadFile(ctx context.Context, src gitops.Source) (*File, error)
 	// GetRef returns the commit a branch points at. found is false when the
@@ -187,19 +180,16 @@ func (o Operation) patchSHA256() string {
 // no benefit, and a branch name has room for sixty-four hex characters.
 func BranchName(runID string) string { return "burn/" + runID }
 
-// Clock is the execution-time clock. It exists so expiry is evaluated against
-// something the test controls and the caller cannot backdate: Dispatch takes a
-// Clock, never a timestamp.
+// Clock is the execution-time clock, so expiry is evaluated against something
+// the caller cannot backdate: Dispatch takes a Clock, never a timestamp.
 type Clock func() time.Time
 
 func SystemClock() time.Time { return time.Now().UTC() }
 
-// Preflight re-checks every precondition immediately before dispatch.
-//
-// None of this is cached from when the plan was made. Policy is evaluated
-// again, the approval is checked again, the object's identity is compared
-// again. The Run field is ignored by Dispatch, which loads the authoritative
-// record itself; it is kept so Check can be exercised on its own.
+// Preflight re-checks every precondition immediately before dispatch. Nothing
+// is cached from when the plan was made: policy is evaluated again, the
+// approval is checked again, the object's identity is compared again. Dispatch
+// ignores the Run field and loads the authoritative record itself.
 type Preflight struct {
 	Run       *state.Run
 	Policy    policy.Config
@@ -211,10 +201,9 @@ type Preflight struct {
 }
 
 // checkAgainst runs the whole gate against a particular record and clock
-// reading, leaving the caller's own Run and Now alone. Dispatch uses it twice,
-// the second time inside the claim transaction. The injected policy, subject,
-// mapping and TargetRef are snapshots, so it establishes nothing about the
-// live cluster or policy file.
+// reading. Dispatch uses it twice, the second time inside the claim
+// transaction. The injected policy, subject, mapping and TargetRef are
+// snapshots, so it establishes nothing about the live cluster or policy file.
 func (p Preflight) checkAgainst(r *state.Run, now time.Time) error {
 	g := p
 	g.Run = r
@@ -310,11 +299,9 @@ func checkOperationScope(op Operation, r *state.Run) error {
 //
 // The authorization is checked twice and the second time counts: reading the
 // source is a remote call, so the whole gate runs again inside the claim
-// transaction against the record as it stands then. A record that changed in
-// between is refused with nothing sent.
-//
-// Each remote step is recorded under the claim before the next is made. A run
-// that already carries an operation is refused rather than resumed.
+// transaction, and a record that changed in between is refused with nothing
+// sent. Each remote step is recorded under the claim before the next is made,
+// and a run that already carries an operation is refused rather than resumed.
 func Dispatch(ctx context.Context, pr Provider, store state.Store, pf Preflight, now Clock) (*state.OperationRecord, error) {
 	if now == nil {
 		return nil, fmt.Errorf("%w: dispatch needs a clock", ErrNotEligible)
@@ -570,8 +557,7 @@ func classOf(err error) error {
 }
 
 // verifyProposal is the preventive half of scope control; reconciliation is
-// the detective half. It establishes three things about the commit just
-// written, before anything is proposed for review:
+// the detective half. Before anything is proposed for review it establishes:
 //
 //   - parent: the commit's actual parent is the authorized base commit.
 //     Ancestry is not enough, since a commit can descend from the base with
@@ -579,10 +565,10 @@ func classOf(err error) error {
 //   - content: the manifest at that commit hashes to what was authorized.
 //   - scope: the comparison touches the authorized path and nothing else.
 //
-// A failure means the pull request is not opened. The branch and the commit
-// still exist, so the operation stays claimed and reconciliation can find it.
-// It cannot prevent the branch changing after this check: that window is
-// about who can push, and writer isolation is what addresses it.
+// A failure leaves the pull request unopened; the branch and commit still
+// exist, so the operation stays claimed and reconciliation can find it. It
+// cannot prevent the branch changing after this check — that window is about
+// who can push, and writer isolation addresses it.
 func verifyProposal(ctx context.Context, pr Provider, d destination, commit string) error {
 	if d.ContentSHA256 == "" || d.BaseCommit == "" || d.Path == "" {
 		return fmt.Errorf("the authorization does not carry a base commit, a path and a content "+

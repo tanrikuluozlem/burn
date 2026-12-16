@@ -69,7 +69,7 @@ func TestLifecycleMachineIsClosed(t *testing.T) {
 			}
 		}
 	}
-	// ADR-004 refuses a verified outcome; it must not have crept in.
+	// A verified outcome is refused; it must not have crept in.
 	for _, p := range Phases() {
 		if p == "verified" {
 			t.Error("a verified phase exists; ADR-004 refuses it")

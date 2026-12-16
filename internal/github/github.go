@@ -1,16 +1,14 @@
-// Package github is the production implementation of execute.Provider.
+// Package github implements execute.Provider over the REST API directly, in
+// eight calls.
 //
-// It speaks the GitHub REST API directly over net/http, with no client
-// library: the surface Burn needs is eight calls.
+// Four documented behaviours it guards against: a blob sha is not a
+// branch-level compare-and-swap; content over 1 MB returns empty with encoding
+// "none" rather than an error; a changed-file list is capped at 3000 entries
+// silently; and a request that times out after the server accepted it still
+// changed the world.
 //
-// Four documented API behaviours it guards against: a blob sha is not a
-// branch-level compare-and-swap; content over 1 MB comes back empty with
-// encoding "none" rather than as an error; a pull request's changed-file list
-// is capped at 3000 entries silently; and a request that times out after the
-// server accepted it still changed the world.
-//
-// Verified against docs.github.com (REST API version 2022-11-28) on
-// 2026-12-14; the precise citations are at each call.
+// Verified against docs.github.com (REST API version 2022-11-28) on 2026-12-14;
+// citations are at each call.
 package github
 
 import (
@@ -67,10 +65,9 @@ const (
 	repoHost = "github.com"
 )
 
-// Secret holds a credential and refuses to render it. A plain string is
-// printed by %v, %+v, %#v, a JSON encoder and anything reaching it by
-// reflection; String, GoString and MarshalJSON below are what fmt and
-// encoding/json actually call.
+// Secret holds a credential and refuses to render it. String, GoString and
+// MarshalJSON cover %v, %+v, %#v and JSON encoding, which would otherwise print
+// a plain string.
 type Secret struct{ v string }
 
 func NewSecret(v string) Secret { return Secret{v: v} }
@@ -160,10 +157,9 @@ func (p Provider) MarshalJSON() ([]byte, error) {
 	}{"github", apiHost})
 }
 
-// redact is a backstop, not the mechanism. Burn does not echo remote
-// diagnostic text at all (see describeStatus): replacing an exact string
-// cannot catch a value the server returned base64-encoded or split across
-// fields.
+// redact is a backstop, not the mechanism: Burn does not echo remote
+// diagnostic text at all (see describeStatus), because replacing an exact
+// string cannot catch a value returned base64-encoded or split across fields.
 func (p *Provider) redact(text string) string {
 	if p.token.Empty() {
 		return text
@@ -203,23 +199,21 @@ type repo struct {
 
 func (r repo) path() string { return "/repos/" + r.owner + "/" + r.name }
 
-// parseRepo turns a mapping's repository URL into an owner and a name. It
-// runs before every call and is what stands between an operator-controlled
-// mapping and the credential going somewhere else, so it refuses rather than
-// canonicalises: a host that is not github.com, a scheme that is not https,
-// userinfo, a port, a query, a fragment, and any path that is not two
-// non-empty segments.
+// parseRepo turns a mapping's repository URL into an owner and a name. It runs
+// before every call and stands between an operator-controlled mapping and the
+// credential reaching another host, so it refuses rather than canonicalises: a
+// host other than github.com, a scheme other than https, userinfo, a port, a
+// query, a fragment, or a path that is not two non-empty segments.
 //
-// Only two normalisations are safe, because neither changes which repository
-// is meant: the host is lower-cased and one trailing ".git" is removed.
+// Only lower-casing the host and dropping one trailing ".git" are safe; neither
+// changes which repository is meant.
 func (p *Provider) parseRepo(raw string) (repo, error) {
 	trimmed := strings.TrimSpace(raw)
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		// Neither the value nor the parser's error is quoted: a URL can carry
-		// a credential in its userinfo, only a successful parse locates
-		// userinfo, and url.Error embeds the whole input. The length
-		// identifies the setting without reproducing it.
+		// Neither the value nor url.Error is quoted: a URL can carry a credential in
+		// userinfo and url.Error embeds the whole input. The length identifies the
+		// setting without reproducing it.
 		return repo{}, p.errorf("%w: the configured repository url (%d characters) could not be "+
 			"parsed, and an unparseable value cannot be shown to be free of an embedded "+
 			"credential, so it is not quoted back", ErrDestination, len(trimmed))
@@ -264,9 +258,8 @@ func (p *Provider) parseRepo(raw string) (repo, error) {
 }
 
 // objectID checks an immutable Git object identifier: 40 lower-case hex
-// characters for SHA-1, or 64 for SHA-256. An abbreviation, a branch name or
-// a tag is mutable, and every place Burn uses one of these must mean exactly
-// one commit.
+// characters for SHA-1 or 64 for SHA-256. Abbreviations, branches and tags are
+// mutable, and every use here must mean exactly one commit.
 func objectID(id, what string) error {
 	if len(id) != 40 && len(id) != 64 {
 		return fmt.Errorf("the %s %q is not a git object id (40 or 64 hexadecimal characters)",
@@ -365,13 +358,12 @@ func (p *Provider) call(ctx context.Context, method, path string, body, out any)
 	return status, err
 }
 
-// callLinked is call, plus the response's link header, for the ruleset
-// enumeration whose documented completeness signal is that the header no
-// longer offers a next page. call delegates here, so there is one request
-// path.
+// callLinked is call plus the response's link header, whose documented
+// completeness signal the ruleset enumeration needs. call delegates here, so
+// there is one request path.
 //
-// The header is read and never dereferenced: following a URL out of it would
-// send the credential to a destination the server chose.
+// The header is read and never dereferenced: following a URL from it would send
+// the credential to a destination the server chose.
 func (p *Provider) callLinked(ctx context.Context, method, path string, body, out any) (int, string, error) {
 	var reader io.Reader
 	if body != nil {
@@ -510,12 +502,9 @@ func safe(path string) string {
 
 func escape(s string) string { return url.PathEscape(s) }
 
-// ReadFile returns the manifest at the branch's current head, pinned to the
-// commit it was read at.
-//
-// Two calls on purpose: the contents endpoint returns the file's blob sha,
-// not the commit the branch is at, so the head is resolved first and the
-// content read at that commit.
+// ReadFile returns the manifest at the branch head, pinned to the commit it was
+// read at. Two calls: the contents endpoint returns a blob sha rather than the
+// branch's commit, so the head is resolved first.
 func (p *Provider) ReadFile(ctx context.Context, src gitops.Source) (*execute.File, error) {
 	r, err := p.parseRepo(src.RepoURL)
 	if err != nil {
@@ -688,10 +677,9 @@ func (p *Provider) ref(ctx context.Context, r repo, branch string) (string, bool
 	return out.Object.SHA, true, nil
 }
 
-// repositoryVisible is what makes a 404 on something inside the repository
-// meaningful. Only a 404 establishes invisibility: 401, and 403 which can
-// mean rate limiting, say nothing about the repository and are returned as
-// the failures they are.
+// repositoryVisible is what makes a 404 inside the repository meaningful. Only
+// a 404 establishes invisibility; 401 and 403, which can mean rate limiting,
+// are returned as the failures they are.
 func (p *Provider) repositoryVisible(ctx context.Context, r repo) (bool, error) {
 	status, err := p.call(ctx, http.MethodGet, r.path(), nil, nil)
 	switch {
@@ -748,15 +736,13 @@ func (p *Provider) CreateBranch(ctx context.Context, src gitops.Source, head, ba
 
 // WriteFile replaces a manifest on head, conditional on the branch head.
 //
-// The REST contents endpoint conditions on the blob being replaced, so it
-// permits a commit on top of someone else's change to a different file.
-// GraphQL's createCommitOnBranch takes a non-null expectedHeadOid — "The git
-// commit oid expected at the head of the branch prior to the commit" — so a
-// branch that moved makes the write fail. That is strictly stronger: if the
-// head is unchanged, nothing on the branch changed.
+// The REST contents endpoint conditions on the blob replaced, so it permits a
+// commit on top of someone else's change to a different file. GraphQL's
+// createCommitOnBranch takes a non-null expectedHeadOid — "The git commit oid
+// expected at the head of the branch prior to the commit" — which is strictly
+// stronger: an unchanged head means nothing on the branch changed.
 //
-// baseBlobSHA stays in the contract because reconciliation records it, and it
-// is validated here, but it is not what the write is conditioned on.
+// baseBlobSHA is validated but is not what the write is conditioned on.
 // expectedHead comes from the persisted authorization and nowhere else.
 func (p *Provider) WriteFile(ctx context.Context, src gitops.Source, head, message string,
 	content []byte, baseBlobSHA, expectedHead string) (string, error) {
@@ -847,10 +833,8 @@ type pullResponse struct {
 	ChangedFiles int `json:"changed_files"`
 }
 
-// FindPullRequest looks for a request from head, open or closed. The list
-// endpoint's entries do not carry merged, so a candidate is read back
-// individually: guessing from state alone would call every closed request
-// merged or none of them.
+// FindPullRequest looks for a request from head, open or closed. List entries
+// do not carry merged, so a candidate is read back individually.
 func (p *Provider) FindPullRequest(ctx context.Context, src gitops.Source, head string) (*execute.PullRequest, error) {
 	r, err := p.parseRepo(src.RepoURL)
 	if err != nil {
@@ -881,10 +865,9 @@ func (p *Provider) FindPullRequest(ctx context.Context, src gitops.Source, head 
 	if err != nil {
 		return nil, err
 	}
-	// Identity before observation: the list was filtered by the server and
-	// the request read back by number, so both are verified. Without that,
-	// every field below describes some request with nothing establishing
-	// which.
+	// Identity before observation: the list was filtered by the server and the
+	// request read back by number, so both are verified. Without that, every field
+	// below describes some request with nothing establishing which.
 	switch {
 	case full.Number != list[0].Number:
 		return nil, p.errorf("%w: request %d was read back and the response names request %d",
@@ -899,10 +882,9 @@ func (p *Provider) FindPullRequest(ctx context.Context, src gitops.Source, head 
 		return nil, err
 	}
 
-	// The re-read is a change detector, not a snapshot: a difference proves
-	// the paged list describes no single state, but equality does not prove
-	// the converse. The comparison is on commit identities, because a base
-	// ref that still reads "main" says nothing.
+	// A change detector, not a snapshot: a difference proves the paged list
+	// describes no single state, equality does not prove the converse. Compared on
+	// commit identities, because a base ref still reading "main" says nothing.
 	after, err := p.pull(ctx, r, full.Number)
 	if err != nil {
 		return nil, err
@@ -1020,14 +1002,13 @@ func (p *Provider) pull(ctx context.Context, r repo, number int) (pullResponse, 
 // pullFiles pages through a request's changed files and reports whether the
 // result is coherent and complete.
 //
-// Four things leave a list that looks whole and is not, and each is refused:
-// the documented 3000-entry cap, which GitHub applies silently; an entry with
-// no filename; a status outside the documented enum; and a duplicate path
-// across pages, which means the list moved while it was read.
+// Four things leave a list that looks whole and is not, each refused: the
+// documented 3000-entry cap, applied silently; an entry with no filename; a
+// status outside the documented enum; and a duplicate path across pages,
+// meaning the list moved while it was read.
 //
-// A rename touches two paths, so the documented previous_filename is counted
-// too. entries is the number of file records seen, which is what the
-// request's own changed_files count is comparable against.
+// A rename touches two paths, so previous_filename is counted too. entries is
+// comparable against the request's own changed_files count.
 func (p *Provider) pullFiles(ctx context.Context, r repo, number int) (paths []string, entries int, complete bool, err error) {
 	seen := map[string]bool{}
 	add := func(path string) bool {

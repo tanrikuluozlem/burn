@@ -11,10 +11,8 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/plan"
 )
 
-// Every model below is a scripted fake, so what these pin is deterministic
-// enforcement under hostile model output, not that a real model ignores
-// injected text.
-//
+// Every model below is a scripted fake, so these pin deterministic enforcement
+// under hostile model output, not that a real model ignores injected text.
 // Where a property is not enforced the test says so in its name and records
 // what the code does today, so closing the gap forces the record to change.
 

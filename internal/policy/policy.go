@@ -1,14 +1,8 @@
-// Package policy decides whether a validated plan is allowed to be proposed
-// for execution, and records who said so.
+// Package policy evaluates execution eligibility and records authorization.
 //
-// Nothing here reads model output. A plan arrives already validated against
-// its evidence; policy asks a different question — not "is this figure real"
-// but "is this change one the operator has permitted at all" — and answers it
-// from configuration the operator wrote.
-//
-// The default is deny. An absent rule is not a permission, an empty
-// configuration permits nothing, and every refusal names the rule that
-// refused.
+// It answers from operator configuration only, never from model output. The
+// default is deny: an absent rule is not a permission, an empty configuration
+// permits nothing, and every refusal names the rule that refused.
 package policy
 
 import (
@@ -18,9 +12,8 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/plan"
 )
 
-// Config is what an operator permits. Its zero value permits nothing, so a
-// caller that forgets to load a file gets refusals rather than silent
-// approval.
+// Config is the operator-supplied execution policy. Its zero value permits
+// nothing.
 type Config struct {
 	// Namespaces is an allowlist. Empty denies everything.
 	Namespaces []string `json:"namespaces"`
@@ -34,14 +27,14 @@ type Config struct {
 	MinReplicas int32 `json:"min_replicas"`
 	// RequirePDB refuses a workload with no PodDisruptionBudget.
 	RequirePDB bool `json:"require_pdb"`
-	// AllowHPA permits a workload with a HorizontalPodAutoscaler. It is false
-	// by default: changing requests under an autoscaler that reacts to them
-	// is a different decision, and Burn does not collect enough to make it.
+	// AllowHPA permits a workload with a HorizontalPodAutoscaler. False by
+	// default: Burn does not collect enough to judge a change under an
+	// autoscaler that reacts to requests.
 	AllowHPA bool `json:"allow_hpa"`
 }
 
-// Subject is what policy is asked about: the workload as the cluster reported
-// it, not as the model described it.
+// Subject is the workload as the cluster reported it, not as the model
+// described it.
 type Subject struct {
 	Kind      string
 	Namespace string
@@ -51,8 +44,7 @@ type Subject struct {
 	HasHPA    bool
 }
 
-// Decision is the answer, with the reasons that produced it. A denial always
-// carries at least one.
+// Decision carries the reasons that produced it. A denial always has one.
 type Decision struct {
 	Allowed bool
 	Reasons []string
@@ -74,9 +66,8 @@ func allowed(list []string, v string) bool {
 	return false
 }
 
-// Evaluate answers from the configuration and the subject alone. It is a pure
-// function: the same inputs give the same decision, and nothing it reads can
-// be influenced by a model.
+// Evaluate is pure: the same configuration and subject give the same decision,
+// and nothing it reads can be influenced by a model.
 func Evaluate(cfg Config, s Subject, p *plan.Plan) Decision {
 	var reasons []string
 
@@ -97,24 +88,17 @@ func Evaluate(cfg Config, s Subject, p *plan.Plan) Decision {
 	return Decision{Allowed: len(reasons) == 0, Reasons: reasons}
 }
 
-// EvaluateRollback judges whether Burn may write to this workload at all,
-// with no plan involved.
-//
-// Whether a reduction may be made is about a plan's figures and cap; whether a
-// workload may be written to is about the workload as it stands — namespace,
-// kind, replicas, disruption budget, autoscaler. A restoration raises requests
-// back, so a cap on reductions says nothing about it.
-//
-// The subject is the current one: a plan recorded days ago establishes nothing
-// about the workload today.
+// EvaluateRollback judges whether Burn may write to this workload at all, with
+// no plan involved. A restoration raises requests back, so the reduction cap
+// does not apply. The subject is the current one: a plan recorded days ago
+// establishes nothing about the workload today.
 func EvaluateRollback(cfg Config, s Subject) Decision {
 	reasons := workloadReasons(cfg, s)
 	return Decision{Allowed: len(reasons) == 0, Reasons: reasons}
 }
 
-// workloadReasons are the constraints that are about the workload rather than
-// about a proposed change. Both evaluations share them, so neither can drift
-// from the other.
+// workloadReasons are the constraints about the workload rather than about a
+// proposed change. Both evaluations share them.
 func workloadReasons(cfg Config, s Subject) []string {
 	var reasons []string
 	if !allowed(cfg.Namespaces, s.Namespace) {
@@ -135,8 +119,7 @@ func workloadReasons(cfg Config, s Subject) []string {
 	return reasons
 }
 
-// reductionReasons caps each resource separately. A plan that halves CPU and
-// leaves memory alone is judged on the CPU change only.
+// reductionReasons caps each resource separately.
 func reductionReasons(cfg Config, p *plan.Plan) []string {
 	var reasons []string
 	for _, r := range []struct {
@@ -167,10 +150,10 @@ func reductionReasons(cfg Config, p *plan.Plan) []string {
 
 // Approval is an operator's decision about one exact plan.
 //
-// Trust model: this record is a local file. It establishes that someone with
-// write access to the state directory approved a plan, not who, and it is not
-// tamper-proof — the plan hash detects an edited plan, not a forged approval.
-// The trust boundary is the filesystem and the operator account.
+// Trust model: a local file. It establishes that someone with write access to
+// the state directory approved a plan, not who, and it is not tamper-proof —
+// the plan hash detects an edited plan, not a forged approval. The trust
+// boundary is the filesystem and the operator account.
 type Approval struct {
 	// PlanHash binds the approval to one exact plan. A plan edited afterwards
 	// hashes differently and the approval no longer matches it.
@@ -178,18 +161,16 @@ type Approval struct {
 	// TargetUID binds it to one exact object. A workload recreated under the
 	// same name is a different object and inherits nothing.
 	TargetUID string `json:"target_uid"`
-	// Operator is who the local account says approved it. It is an
-	// attribution, not an authentication.
+	// Operator is an attribution, not an authentication.
 	Operator string `json:"operator"`
-	// Scope records the resources the approval covers, so widening the change
-	// later cannot ride on it.
+	// Scope records the resources the approval covers, so a widened change
+	// cannot ride on it.
 	Resources []string `json:"resources"`
 
-	// OperationDigest binds the approval to one concrete operation: a repository,
-	// a branch, a manifest path, a container and the exact patch. Without it the
-	// same approval could be reused to write a different file in a different
-	// repository. It is empty until Bind is called, and an empty one authorises
-	// no dispatch.
+	// OperationDigest binds the approval to one repository, branch, manifest
+	// path, container and patch; without it the same approval could write a
+	// different file elsewhere. Empty until Bind, and an empty one authorises no
+	// dispatch.
 	OperationDigest string `json:"operation_digest,omitempty"`
 
 	GrantedAt time.Time `json:"granted_at"`
@@ -198,11 +179,8 @@ type Approval struct {
 }
 
 // Bind records the one operation this approval authorises. It is separate from
-// Grant because the operation is only known once the mapping is resolved and
-// the patch is generated, both of which happen after policy has spoken.
-//
-// Rebinding is refused. An approval authorises one operation; pointing it at
-// another is a new decision, not an amendment.
+// Grant because the operation is known only after the mapping is resolved and
+// the patch generated. Rebinding is refused.
 func (a *Approval) Bind(digest string) error {
 	switch {
 	case a == nil:
@@ -216,9 +194,8 @@ func (a *Approval) Bind(digest string) error {
 	return nil
 }
 
-// Authorizes is the question asked immediately before an external side effect.
-// It is Covers plus the operation binding, so a caller cannot dispatch by
-// checking the weaker question.
+// Authorizes is Covers plus the operation binding, asked immediately before an
+// external side effect so a caller cannot dispatch on the weaker question.
 func (a *Approval) Authorizes(p *plan.Plan, targetUID, operationDigest string, now time.Time) error {
 	if err := a.Covers(p, targetUID, now); err != nil {
 		return err
@@ -234,13 +211,11 @@ func (a *Approval) Authorizes(p *plan.Plan, targetUID, operationDigest string, n
 	return nil
 }
 
-// ErrNoApproval is what execution gets when nobody approved anything. It is
-// the default answer.
+// ErrNoApproval is the default answer when nobody approved anything.
 var ErrNoApproval = fmt.Errorf("no approval")
 
-// Grant records an approval for a plan that policy allowed. It refuses to
-// record one for a plan policy refused, so a denial cannot be stored and then
-// read back as permission.
+// Grant refuses to record an approval for a plan policy denied, so a denial
+// cannot be read back as permission.
 func Grant(d Decision, p *plan.Plan, targetUID, operator string, now time.Time, ttl time.Duration) (*Approval, error) {
 	if !d.Allowed {
 		return nil, fmt.Errorf("%w: %s", ErrNoApproval, d.Error())
@@ -266,8 +241,8 @@ func Grant(d Decision, p *plan.Plan, targetUID, operator string, now time.Time, 
 	}, nil
 }
 
-// changedResources names what the plan proposes to alter, so an approval for a
-// CPU change cannot later cover a memory change as well.
+// changedResources names what the plan alters, so a CPU approval cannot cover
+// a memory change.
 func changedResources(p *plan.Plan) []string {
 	var out []string
 	if p.Proposed.CPUMillicores != nil {
@@ -279,8 +254,8 @@ func changedResources(p *plan.Plan) []string {
 	return out
 }
 
-// Covers reports whether this approval still authorises acting on exactly this
-// plan against exactly this object. Every clause is a refusal by default.
+// Covers reports whether this approval still authorises exactly this plan
+// against exactly this object. Every clause refuses by default.
 func (a *Approval) Covers(p *plan.Plan, targetUID string, now time.Time) error {
 	if a == nil {
 		return ErrNoApproval
@@ -300,9 +275,7 @@ func (a *Approval) Covers(p *plan.Plan, targetUID string, now time.Time) error {
 	case !now.Before(a.ExpiresAt):
 		return fmt.Errorf("%w: the approval expired at %s", ErrNoApproval, a.ExpiresAt.Format(time.RFC3339))
 	}
-	// A plan that grew a second resource since approval is not the plan that
-	// was approved, even though the hash check would already have caught it.
-	// Checking anyway keeps the scope explicit rather than incidental.
+	// Scope is checked explicitly, though the hash check would also catch it.
 	want := changedResources(p)
 	if len(want) != len(a.Resources) {
 		return fmt.Errorf("%w: the approval covers %v, the plan changes %v", ErrNoApproval, a.Resources, want)

@@ -105,10 +105,9 @@ func (p *httpProvider) ReadFileAt(ctx context.Context, src gitops.Source, commit
 
 // IsAncestor asks the comparison endpoint. GitHub's compare answer carries a
 // status of identical, ahead, behind or diverged, and base is an ancestor of
-// head exactly when head is ahead of it or the two are identical.
-//
-// This is a local stub and establishes nothing about the real API. The
-// production provider and its wire test live in internal/github.
+// head exactly when head is ahead of it or the two are identical. This is a
+// local stub and establishes nothing about the real API; the production
+// provider and its wire test live in internal/github.
 func (p *httpProvider) IsAncestor(ctx context.Context, src gitops.Source, ancestor, descendant string) (bool, error) {
 	resp, err := p.do(ctx, http.MethodGet,
 		"/repos/org/infra/compare/"+ancestor+"..."+descendant, nil)
@@ -249,12 +248,11 @@ func (p *httpProvider) Compare(ctx context.Context, src gitops.Source, base, hea
 }
 
 // RequireWriterIsolation mirrors the production contract: active restrictions
-// are not exclusive isolation, so it establishes all three facts the
-// production provider establishes and refuses if any is missing.
-//
-// It fails closed in every direction — missing restrictions, an unreadable
-// answer, a withheld bypass list, an unidentifiable credential and a foreign
-// bypass actor are all refusals.
+// are not exclusive isolation, so it establishes all three facts the production
+// provider establishes and refuses if any is missing. It fails closed in every
+// direction — missing restrictions, an unreadable answer, a withheld bypass
+// list, an unidentifiable credential and a foreign bypass actor are all
+// refusals.
 func (p *httpProvider) RequireWriterIsolation(ctx context.Context, src gitops.Source, branch string) error {
 	var rules []struct {
 		Type string `json:"type"`

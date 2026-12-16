@@ -1,8 +1,8 @@
 // Package rollout observes whether a change reached the cluster. It reads; it
 // never writes, and it never runs resident.
 //
-// The six questions below are deliberately separate, because collapsing them
-// is how a tool reports success it has not seen:
+// The six questions are kept separate, because collapsing them is how a tool
+// reports success it has not seen:
 //
 //	source accepted     a pull request was merged
 //	synchronized        a GitOps controller wrote the change to the cluster
@@ -11,9 +11,7 @@
 //	complete            every replica runs the new spec
 //	healthy             those replicas are actually available
 //
-// A merged pull request is not a synchronized cluster. A synchronized cluster
-// is not an observed generation. Ready replicas are not a verified
-// application. Each step is reported on its own.
+// Each step is reported on its own.
 package rollout
 
 import (

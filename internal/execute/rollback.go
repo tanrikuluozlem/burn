@@ -148,9 +148,10 @@ func (p RollbackPreflight) Check() error {
 	// bound to the snapshot it was prepared against, and Rollback re-checks
 	// that the snapshot has not moved between preparation and claim.
 	if r.Rollback != nil && r.Rollback.Authorized.Prepared != p.Current {
-		return fmt.Errorf("%w: this rollback was prepared against resource version %s and the caller "+
-			"now holds %s", ErrNotEligible, r.Rollback.Authorized.Prepared.ResourceVersion,
-			p.Current.ResourceVersion)
+		was := r.Rollback.Authorized.Prepared
+		return fmt.Errorf("%w: this rollback was prepared against resource version %s at generation %d "+
+			"and the caller now holds %s at generation %d", ErrNotEligible,
+			was.ResourceVersion, was.Generation, p.Current.ResourceVersion, p.Current.Generation)
 	}
 
 	// EvaluateRollback judges the workload as it stands now and does not consult

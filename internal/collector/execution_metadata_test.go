@@ -72,9 +72,25 @@ func TestExecutionMetadataRecordsEveryContainerResourceBlock(t *testing.T) {
 func TestContainerSpecCannotCarrySensitiveFields(t *testing.T) {
 	_, _, specs := executionMetadata(nil, nil, syntheticContainers())
 
+	// An explicit allowlist rather than a count: the point is that nothing
+	// from a container's environment, image, command or volumes can be added
+	// without this failing, and a count alone would not say which field is new.
+	allowed := map[string]bool{
+		"Name": true, "CPURequest": true, "CPULimit": true,
+		"MemoryRequest": true, "MemoryLimit": true,
+		// Presence of each request, which is a boolean about a figure already
+		// here and carries no author-supplied text.
+		"CPURequestSet": true, "MemoryRequestSet": true,
+	}
 	var spec ContainerSpec
-	if got := reflectFieldNames(spec); len(got) != 5 {
-		t.Errorf("ContainerSpec carries %v; it should stay name plus four figures", got)
+	got := reflectFieldNames(spec)
+	for _, f := range got {
+		if !allowed[f] {
+			t.Errorf("ContainerSpec gained %q; it carries a name, four figures and their presence", f)
+		}
+	}
+	if len(got) != len(allowed) {
+		t.Errorf("ContainerSpec carries %v, want exactly %d allowlisted fields", got, len(allowed))
 	}
 	for _, s := range specs {
 		if containsAny(s.Name, syntheticSecretEnv, "registry.synthetic.invalid", "password") {

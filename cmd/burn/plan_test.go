@@ -1,17 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/tanrikuluozlem/burn/internal/agent"
+	"github.com/tanrikuluozlem/burn/internal/billing"
 	"github.com/tanrikuluozlem/burn/internal/plan"
+	"github.com/tanrikuluozlem/burn/internal/state"
 )
 
 func TestPlanCommandIsRegisteredAndHidden(t *testing.T) {
@@ -520,5 +525,126 @@ func TestJSONOutputOmitsProvenanceWithoutAPlan(t *testing.T) {
 		if string(doc["Plan"]) != "null" {
 			t.Errorf("%s: Plan = %s, want null", term, doc["Plan"])
 		}
+	}
+}
+
+// recorded stands in for the investigator's record of what each reconciliation
+// observed.
+type recorded map[string]agent.Reconciliation
+
+func (r recorded) Reconciled(id string) (agent.Reconciliation, bool) { v, ok := r[id]; return v, ok }
+
+// A run that cannot say what the bill was before cannot report what changed.
+// When the investigation did reach the provider, the figure must be kept.
+func TestBaselineForKeepsTheCitedReconciliation(t *testing.T) {
+	const id = "evidence-1"
+	tools := recorded{id: agent.Reconciliation{
+		Report: &billing.ReconciliationReport{
+			TotalActualCost: 412.50, TotalEstimatedCost: 400, DaysQueried: 7,
+			PeriodStart: time.Now().UTC().AddDate(0, 0, -7), PeriodEnd: time.Now().UTC(),
+		},
+		Provider: "aws", DelayHours: 24,
+	}}
+
+	p := &plan.Plan{ExpectedSavings: &plan.Value{Amount: 50, Source: plan.EvidenceRef{EvidenceID: id}}}
+	b := baselineFor(tools, p)
+	if b == nil {
+		t.Fatal("the cited billing evidence was discarded")
+	}
+	if b.Availability == state.AvailabilityUnavailable {
+		t.Errorf("a reached provider was recorded as unavailable: %+v", b)
+	}
+	if b.ObservedCost == nil || *b.ObservedCost != 412.50 {
+		t.Errorf("observed cost = %v, want what the provider billed", b.ObservedCost)
+	}
+	if !b.Scope.Cluster || b.Scope.Workload != "" {
+		t.Errorf("scope = %+v, want the cluster reconciliation it is", b.Scope)
+	}
+	if b.EvidenceID != id || b.Provider != "aws" || b.DataDelayHours != 24 {
+		t.Errorf("baseline = %+v", b)
+	}
+}
+
+// A plan citing no reconciliation, or one this process never produced, must not
+// be given a baseline invented here.
+func TestBaselineForRefusesToInventOne(t *testing.T) {
+	tools := recorded{}
+	for name, p := range map[string]*plan.Plan{
+		"no savings figure": {},
+		"no evidence cited": {ExpectedSavings: &plan.Value{Amount: 50}},
+		"unknown evidence": {ExpectedSavings: &plan.Value{
+			Amount: 50, Source: plan.EvidenceRef{EvidenceID: "never-produced"}}},
+	} {
+		if b := baselineFor(tools, p); b != nil {
+			t.Errorf("%s: produced a baseline %+v", name, b)
+		}
+	}
+}
+
+// The run must be recorded against the cluster the investigation read, and
+// `burn exec` must be able to point at that same cluster. Both commands carry
+// the selection; neither infers it.
+func TestClusterSelectionCrossesTheSaveAndExecutionBoundaries(t *testing.T) {
+	defer func() {
+		planState, planKubeconfig, planContext = "", "", ""
+		execState, execOperator, execKubeconfig, execContext = "", "", "", ""
+	}()
+
+	planState, planKubeconfig, planContext = t.TempDir(), "/synthetic/kubeconfig", "staging"
+	saved := planBoundaryConfig("operator@synthetic.invalid")
+	if saved.Kubeconfig != "/synthetic/kubeconfig" || saved.Kubecontext != "staging" {
+		t.Errorf("the save boundary dropped the cluster selection: %+v", saved)
+	}
+	if saved.StateRoot != planState || saved.Operator != "operator@synthetic.invalid" {
+		t.Errorf("config = %+v", saved)
+	}
+
+	execState, execOperator = t.TempDir(), "operator@synthetic.invalid"
+	execKubeconfig, execContext = "/synthetic/kubeconfig", "staging"
+	run, err := execConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Kubeconfig != "/synthetic/kubeconfig" || run.Kubecontext != "staging" {
+		t.Errorf("the execution boundary dropped the cluster selection: %+v", run)
+	}
+
+	// Both commands expose the flags, so neither depends on an ambient default.
+	for _, c := range []struct {
+		command *cobra.Command
+		name    string
+	}{{planCmd, "plan"}, {execCmd, "exec"}} {
+		for _, flag := range []string{"kubeconfig", "context"} {
+			if c.command.Flag(flag) == nil && c.command.PersistentFlags().Lookup(flag) == nil {
+				t.Errorf("%s does not accept --%s", c.name, flag)
+			}
+		}
+	}
+}
+
+// --output json must leave exactly one JSON document on stdout. What --save
+// reports is a diagnostic and belongs on stderr.
+func TestSaveDiagnosticsStayOffStdout(t *testing.T) {
+	defer func() { planDiagnostics = os.Stderr }()
+	var out bytes.Buffer
+	planDiagnostics = &out
+
+	planNote("recorded run %s", "abc")
+	if out.String() != "recorded run abc\n" {
+		t.Errorf("diagnostic = %q", out.String())
+	}
+
+	src, err := os.ReadFile("plan.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	start := strings.Index(body, "func savePlan(")
+	end := strings.Index(body[start:], "\n}\n")
+	if start < 0 || end < 0 {
+		t.Fatal("savePlan not found")
+	}
+	if strings.Contains(body[start:start+end], "os.Stdout") {
+		t.Error("savePlan writes to stdout, which breaks --output json")
 	}
 }

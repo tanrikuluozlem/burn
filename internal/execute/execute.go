@@ -197,7 +197,10 @@ type Preflight struct {
 	Current   state.TargetRef
 	Mapping   *gitops.Resolution
 	Operation Operation
-	Now       time.Time
+	// The workload's containers as the cluster reports them now. An empty Live
+	// refuses: the check cannot be skipped by omitting its input.
+	Live []state.ContainerRequests
+	Now  time.Time
 }
 
 // checkAgainst runs the whole gate against a particular record and clock
@@ -209,6 +212,22 @@ func (p Preflight) checkAgainst(r *state.Run, now time.Time) error {
 	g.Run = r
 	g.Now = now
 	return g.Check()
+}
+
+func (p Preflight) liveMatchesRecorded() error {
+	r := p.Run
+	if len(p.Live) == 0 {
+		return fmt.Errorf("%s was not read back, so the recorded pre-change state cannot be "+
+			"confirmed against the cluster", r.Target)
+	}
+	// Check has already established there is exactly one recorded container.
+	want := r.PreState[0]
+	for _, live := range p.Live {
+		if live.Name == want.Name {
+			return want.MatchesLive(live)
+		}
+	}
+	return fmt.Errorf("container %q is no longer part of %s", want.Name, r.Target)
 }
 
 // Check answers whether this run may produce an external side effect.
@@ -237,13 +256,27 @@ func (p Preflight) Check() error {
 			ErrNotEligible, r.ID, r.Operation.Status)
 	}
 
-	if !r.Target.SameObject(p.Current) {
-		return fmt.Errorf("%w: %s is no longer the object that was approved; it was replaced",
-			ErrNotEligible, r.Target)
+	// Identity and desired state. The resource version is deliberately not
+	// compared; see TargetRef.
+	if err := r.Target.SameDesiredState(p.Current); err != nil {
+		return fmt.Errorf("%w: %v", ErrNotEligible, err)
 	}
-	if !r.Target.Unchanged(p.Current) {
-		return fmt.Errorf("%w: %s changed since the plan was built against it (resource version moved)",
-			ErrNotEligible, r.Target)
+	// An unchanged generation does not establish that the recorded pre-change
+	// values are what the cluster holds.
+	if err := p.liveMatchesRecorded(); err != nil {
+		return fmt.Errorf("%w: %v", ErrNotEligible, err)
+	}
+	// Checked here too, because this runs again inside the claim transaction
+	// after Prepare's earlier reading.
+	if p.Mapping == nil {
+		return fmt.Errorf("%w: run %s has no repository mapping", ErrNotEligible, r.ID)
+	}
+	if err := r.Ownership.Matches(state.OwnershipRef{
+		Controller:  p.Mapping.Ownership.Controller,
+		Application: p.Mapping.Ownership.Application,
+		Conflicted:  p.Mapping.Ownership.Conflicted,
+	}); err != nil {
+		return fmt.Errorf("%w: %v", ErrNotEligible, err)
 	}
 	if d := policy.Evaluate(p.Policy, p.Subject, r.Plan); !d.Allowed {
 		return fmt.Errorf("%w: %s", ErrNotEligible, d.Error())

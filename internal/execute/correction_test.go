@@ -393,6 +393,7 @@ func approvedWith(t *testing.T, store state.Store, document []byte) (*state.Run,
 		t.Fatal(err)
 	}
 	r.Baseline = state.UnavailableBaseline(at(), state.BaselineScope{Cluster: true}, "athena not configured")
+	r.Ownership = &state.OwnershipRef{Controller: "argocd", Application: "shop"}
 
 	a, err := policy.Grant(policy.Evaluate(policyConfig(), subject(), p), p, target().UID, "operator", at(), time.Hour)
 	if err != nil {
@@ -410,8 +411,9 @@ func approvedWith(t *testing.T, store state.Store, document []byte) (*state.Run,
 		t.Fatal(err)
 	}
 	res := &gitops.Resolution{Workload: gitops.WorkloadKey{Namespace: "prod", Kind: "Deployment", Name: "api"},
-		TargetUID: target().UID, Source: source()}
-	return r, Preflight{Run: r, Policy: policyConfig(), Subject: subject(),
+		TargetUID: target().UID, Source: source(),
+		Ownership: gitops.Ownership{Controller: "argocd", Application: "shop"}}
+	return r, Preflight{Run: r, Policy: policyConfig(), Subject: subject(), Live: live(),
 		Current: target(), Mapping: res, Operation: op}
 }
 

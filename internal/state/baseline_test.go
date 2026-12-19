@@ -239,9 +239,34 @@ func TestRunPersistsNoArbitraryMetadata(t *testing.T) {
 		}
 	}
 
+	// An allowlist rather than a count, so a new field has to be named here to
+	// pass and nothing author-supplied can be added quietly.
+	allowed := map[string]bool{
+		"Name": true, "CPURequest": true, "CPULimit": true,
+		"MemoryRequest": true, "MemoryLimit": true,
+		// Which of those requests the container actually set: booleans about
+		// figures already present, carrying no text from the workload.
+		"Presence": true,
+	}
 	cs := reflect.TypeOf(ContainerState{})
-	if cs.NumField() != 5 {
-		t.Errorf("ContainerState carries %d fields; it should stay a name and four figures", cs.NumField())
+	for i := 0; i < cs.NumField(); i++ {
+		if name := cs.Field(i).Name; !allowed[name] {
+			t.Errorf("ContainerState gained %q; it carries a name, four figures and their presence", name)
+		}
+	}
+	if cs.NumField() != len(allowed) {
+		t.Errorf("ContainerState carries %d fields, want the %d allowlisted", cs.NumField(), len(allowed))
+	}
+
+	// Ownership is recorded as plain controller and application text, never as
+	// the marker maps it was read from.
+	or := reflect.TypeOf(OwnershipRef{})
+	for i := 0; i < or.NumField(); i++ {
+		switch or.Field(i).Name {
+		case "Controller", "Application", "Conflicted":
+		default:
+			t.Errorf("OwnershipRef gained %q", or.Field(i).Name)
+		}
 	}
 
 	// And nothing resembling an annotation survives a serialized run.

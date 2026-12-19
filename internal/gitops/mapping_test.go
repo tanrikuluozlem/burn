@@ -298,3 +298,80 @@ func TestSupportedCasesAreStatedExplicitly(t *testing.T) {
 		}
 	}
 }
+
+// The operator's statement is the expectation; the cluster's markers are read
+// only to notice disagreement. A marker that changed after the mapping was
+// written must refuse rather than quietly redirect or be believed.
+func TestResolveRefusesWhenTheClusterContradictsTheStatedOwner(t *testing.T) {
+	key := WorkloadKey{Namespace: "prod", Kind: "Deployment", Name: "api"}
+	cfg := Config{Rules: []Rule{{
+		Workload: key,
+		Source: Source{RepoURL: "https://git.synthetic.invalid/org/infra",
+			Branch: "main", Path: "apps/api.json"},
+		Expect: ExpectedOwnership{Application: "shop"},
+	}}}
+
+	agreeing := map[string]string{"app.kubernetes.io/instance": "shop"}
+	if _, err := cfg.Resolve(key, "uid-1", agreeing, nil); err != nil {
+		t.Fatalf("the stated owner was refused: %v", err)
+	}
+
+	for name, labels := range map[string]map[string]string{
+		"a different application": {"app.kubernetes.io/instance": "someone-elses-app"},
+		"nothing at all":          {},
+	} {
+		_, err := cfg.Resolve(key, "uid-1", labels, nil)
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("%s: err = %v, want %v", name, err, ErrConflict)
+		}
+	}
+}
+
+// A controller the operator did not state is a disagreement too: Helm taking
+// over a workload Argo CD used to manage is not a detail.
+func TestResolveRefusesWhenTheControllerIsNotTheStatedOne(t *testing.T) {
+	key := WorkloadKey{Namespace: "prod", Kind: "Deployment", Name: "api"}
+	cfg := Config{Rules: []Rule{{
+		Workload: key,
+		Source: Source{RepoURL: "https://git.synthetic.invalid/org/infra",
+			Branch: "main", Path: "apps/api.json"},
+		Expect: ExpectedOwnership{Controller: "argocd", Application: "shop"},
+	}}}
+
+	argo := map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:prod/api"}
+	if _, err := cfg.Resolve(key, "uid-1", nil, argo); err != nil {
+		t.Fatalf("the stated controller was refused: %v", err)
+	}
+
+	helmLabels := map[string]string{"app.kubernetes.io/managed-by": "Helm"}
+	helmAnnotations := map[string]string{
+		"meta.helm.sh/release-name":      "shop",
+		"meta.helm.sh/release-namespace": "prod",
+	}
+	_, err := cfg.Resolve(key, "uid-1", helmLabels, helmAnnotations)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want %v", err, ErrConflict)
+	}
+	if !strings.Contains(err.Error(), "argocd") {
+		t.Errorf("the refusal does not name what was expected: %v", err)
+	}
+}
+
+// Stating no expectation keeps the previous behaviour: markers are recorded
+// and never asked to agree with anything.
+func TestResolveWithNoStatedOwnerStillResolves(t *testing.T) {
+	key := WorkloadKey{Namespace: "prod", Kind: "Deployment", Name: "api"}
+	cfg := Config{Rules: []Rule{{
+		Workload: key,
+		Source: Source{RepoURL: "https://git.synthetic.invalid/org/infra",
+			Branch: "main", Path: "apps/api.json"},
+	}}}
+	res, err := cfg.Resolve(key, "uid-1",
+		map[string]string{"app.kubernetes.io/instance": "whatever"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Ownership.Application != "whatever" {
+		t.Errorf("the marker was not recorded: %+v", res.Ownership)
+	}
+}

@@ -714,7 +714,7 @@ func (c *Collector) collectWorkloads(ctx context.Context, execMeta bool) ([]Work
 			// priority class
 			w.PriorityClass = d.Spec.Template.Spec.PriorityClassName
 			if execMeta {
-				w.UID, w.ResourceVersion = string(d.UID), d.ResourceVersion
+				w.UID, w.ResourceVersion, w.Generation = string(d.UID), d.ResourceVersion, d.Generation
 				w.Labels, w.Annotations, w.Containers = executionMetadata(
 					d.Labels, d.Annotations, d.Spec.Template.Spec.Containers)
 			}
@@ -758,7 +758,7 @@ func (c *Collector) collectWorkloads(ctx context.Context, execMeta bool) ([]Work
 			w.HasGPU = hasGPURequest(s.Spec.Template.Spec.Containers)
 			w.PriorityClass = s.Spec.Template.Spec.PriorityClassName
 			if execMeta {
-				w.UID, w.ResourceVersion = string(s.UID), s.ResourceVersion
+				w.UID, w.ResourceVersion, w.Generation = string(s.UID), s.ResourceVersion, s.Generation
 				w.Labels, w.Annotations, w.Containers = executionMetadata(
 					s.Labels, s.Annotations, s.Spec.Template.Spec.Containers)
 			}
@@ -789,7 +789,7 @@ func (c *Collector) collectWorkloads(ctx context.Context, execMeta bool) ([]Work
 			w.HasGPU = hasGPURequest(ds.Spec.Template.Spec.Containers)
 			w.PriorityClass = ds.Spec.Template.Spec.PriorityClassName
 			if execMeta {
-				w.UID, w.ResourceVersion = string(ds.UID), ds.ResourceVersion
+				w.UID, w.ResourceVersion, w.Generation = string(ds.UID), ds.ResourceVersion, ds.Generation
 				w.Labels, w.Annotations, w.Containers = executionMetadata(
 					ds.Labels, ds.Annotations, ds.Spec.Template.Spec.Containers)
 			}
@@ -913,12 +913,18 @@ func executionMetadata(labels, annotations map[string]string, containers []corev
 
 	var specs []ContainerSpec
 	for _, c := range containers {
+		// Cpu() and Memory() return a zero quantity for an absent request, so
+		// presence is read from the map rather than inferred from the figure.
+		_, cpuSet := c.Resources.Requests[corev1.ResourceCPU]
+		_, memSet := c.Resources.Requests[corev1.ResourceMemory]
 		specs = append(specs, ContainerSpec{
-			Name:          c.Name,
-			CPURequest:    c.Resources.Requests.Cpu().MilliValue(),
-			CPULimit:      c.Resources.Limits.Cpu().MilliValue(),
-			MemoryRequest: c.Resources.Requests.Memory().Value(),
-			MemoryLimit:   c.Resources.Limits.Memory().Value(),
+			Name:             c.Name,
+			CPURequest:       c.Resources.Requests.Cpu().MilliValue(),
+			CPULimit:         c.Resources.Limits.Cpu().MilliValue(),
+			MemoryRequest:    c.Resources.Requests.Memory().Value(),
+			MemoryLimit:      c.Resources.Limits.Memory().Value(),
+			CPURequestSet:    cpuSet,
+			MemoryRequestSet: memSet,
 		})
 	}
 	return keptLabels, keptAnnotations, specs

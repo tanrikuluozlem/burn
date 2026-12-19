@@ -238,6 +238,13 @@ type before struct {
 	id       string
 	planHash string
 
+	// The discovery evidence forward execution is gated on. It is fixed when
+	// the run is recorded, for the same reason the target is: a later caller
+	// must not be able to make a run dispatchable by rewriting what the
+	// investigation saw.
+	ownership string
+	preState  string
+
 	approval         string
 	rollbackApproval string
 
@@ -258,6 +265,8 @@ func snapshot(r *Run) before {
 		target:           r.Target,
 		id:               r.ID,
 		planHash:         r.PlanHash,
+		ownership:        fingerprintOf(r.Ownership),
+		preState:         fingerprintOf(r.PreState),
 		approval:         fingerprintOf(r.Approval),
 		rollbackApproval: fingerprintOf(r.RollbackApproval),
 	}
@@ -291,6 +300,12 @@ func (b before) check(r *Run, id string, w writer) error {
 		return fmt.Errorf("%w: run %s: a run's plan hash cannot be changed", ErrImmutable, id)
 	case r.Target != b.target:
 		return fmt.Errorf("%w: run %s: the target is fixed when the run is recorded", ErrImmutable, id)
+	case fingerprintOf(r.Ownership) != b.ownership:
+		return fmt.Errorf("%w: run %s: what the cluster said managed the workload is fixed when the "+
+			"run is recorded", ErrImmutable, id)
+	case fingerprintOf(r.PreState) != b.preState:
+		return fmt.Errorf("%w: run %s: the pre-change state is fixed when the run is recorded",
+			ErrImmutable, id)
 	}
 
 	// Execution identity is an approval plus its bound operation: letting the

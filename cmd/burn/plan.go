@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -16,8 +17,12 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tanrikuluozlem/burn/internal/agent"
 	"github.com/tanrikuluozlem/burn/internal/billing"
+	"github.com/tanrikuluozlem/burn/internal/collector"
+	"github.com/tanrikuluozlem/burn/internal/gitops"
+	"github.com/tanrikuluozlem/burn/internal/operator"
 	"github.com/tanrikuluozlem/burn/internal/plan"
 	"github.com/tanrikuluozlem/burn/internal/pricing"
+	"github.com/tanrikuluozlem/burn/internal/state"
 )
 
 var (
@@ -31,6 +36,9 @@ var (
 	planPeriod     string
 	planOutput     string
 	planVerbose    bool
+	planSave       bool
+	planState      string
+	planOperator   string
 )
 
 // errNoPlan separates a run that completed without an accepted plan from a run
@@ -65,6 +73,9 @@ func init() {
 	f.StringVar(&planPeriod, "period", "", "analysis period (e.g. 1h, 7d, 30d)")
 	f.StringVarP(&planOutput, "output", "o", "table", "output format (table|json)")
 	f.BoolVarP(&planVerbose, "verbose", "v", false, "verbose output")
+	f.BoolVar(&planSave, "save", false, "record an accepted plan as an execution run")
+	f.StringVar(&planState, "state", "", "directory to record the run in; required with --save")
+	f.StringVar(&planOperator, "operator", "", "identity recorded against the run (default: $USER)")
 
 	rootCmd.AddCommand(planCmd)
 }
@@ -78,6 +89,9 @@ func runPlan(_ *cobra.Command, _ []string) error {
 
 	if planGoal == "" {
 		return fmt.Errorf("--goal is required")
+	}
+	if planSave && planState == "" {
+		return fmt.Errorf("--state is required with --save")
 	}
 	if planPeriod != "" && !isValidPeriod(planPeriod) {
 		return fmt.Errorf("invalid period %q: use Prometheus duration format (e.g. 1h, 7d, 30d)", planPeriod)
@@ -143,7 +157,157 @@ func runPlan(_ *cobra.Command, _ []string) error {
 	if res.Termination != agent.TerminatedPlan || res.Plan == nil {
 		return wrapNoPlan(res.Termination)
 	}
+	if planSave {
+		return savePlan(tools, res.Plan)
+	}
 	return nil
+}
+
+// savePlan records the accepted plan against the object the cited evidence was
+// produced from, not against the most recent observation of that name.
+func savePlan(tools *agent.Tools, p *plan.Plan) error {
+	w, err := discoveredFor(tools, p)
+	if err != nil {
+		return err
+	}
+
+	who := planOperator
+	if who == "" {
+		who = os.Getenv("USER")
+	}
+	if who == "" {
+		return fmt.Errorf("--operator is required: nothing here can discover who is acting")
+	}
+
+	b, err := operator.New(planBoundaryConfig(who))
+	if err != nil {
+		return err
+	}
+	run, err := b.Save(p, operator.Observation{
+		Target:    targetOf(w),
+		PreState:  preStateOf(w),
+		Ownership: ownershipOf(w),
+		Baseline:  baselineFor(tools, p),
+	})
+	if err != nil {
+		return err
+	}
+	planNote("\nrecorded run %s against %s (uid %s, generation %d)",
+		run.ID, run.Target, run.Target.UID, run.Target.Generation)
+	planNote("inspect it with: burn exec show %s --state %s", run.ID, planState)
+	return nil
+}
+
+// planBoundaryConfig carries the investigation's cluster selection into the
+// record, so the run is saved against the cluster it was built from. `burn
+// exec` is pointed at that cluster by its own flags.
+func planBoundaryConfig(who string) operator.Config {
+	return operator.Config{
+		StateRoot: planState, Operator: who,
+		Kubeconfig: planKubeconfig, Kubecontext: planContext,
+	}
+}
+
+// planDiagnostics is where --save reports what it recorded. It is stderr so
+// --output json leaves exactly one JSON document on stdout.
+var planDiagnostics io.Writer = os.Stderr
+
+func planNote(format string, args ...any) {
+	fmt.Fprintf(planDiagnostics, format+"\n", args...)
+}
+
+// ownershipOf records what the cluster's allowlisted markers said. A workload
+// nobody claims records an empty value; nil would mean no reading was taken.
+func ownershipOf(w collector.WorkloadInfo) *state.OwnershipRef {
+	o := gitops.ReadOwnership(w.Labels, w.Annotations, gitops.WorkloadKey{
+		Namespace: w.Namespace, Kind: w.Kind, Name: w.Name})
+	return &state.OwnershipRef{
+		Controller: o.Controller, Application: o.Application, Conflicted: o.Conflicted}
+}
+
+// baselineFor keeps the billing evidence the plan's savings figure came from.
+// A plan citing no reconciliation, or one this process did not produce, yields
+// nil and Save records the absence.
+// reconciliations is the narrow view of the tool layer a baseline needs,
+// declared here so no second entry point into the investigator is exported.
+type reconciliations interface {
+	Reconciled(evidenceID string) (agent.Reconciliation, bool)
+}
+
+func baselineFor(tools reconciliations, p *plan.Plan) *state.Baseline {
+	if p.ExpectedSavings == nil || p.ExpectedSavings.Source.EvidenceID == "" {
+		return nil
+	}
+	r, ok := tools.Reconciled(p.ExpectedSavings.Source.EvidenceID)
+	if !ok {
+		return nil
+	}
+	// Burn reconciles a cluster. Recording the scope as the workload would
+	// present a cluster figure as that workload's bill.
+	b, err := state.BaselineFrom(r.Report, r.Provider, r.DelayHours,
+		state.BaselineScope{Cluster: true}, p.ExpectedSavings.Source.EvidenceID, time.Now().UTC())
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// discoveredFor requires every figure the plan states to come from one
+// observation, or the identity it would be recorded against is ambiguous.
+func discoveredFor(tools *agent.Tools, p *plan.Plan) (collector.WorkloadInfo, error) {
+	var ids []string
+	for _, v := range []*plan.Value{p.Current.CPUMillicores, p.Current.MemoryBytes} {
+		if v != nil && v.Source.EvidenceID != "" {
+			ids = append(ids, v.Source.EvidenceID)
+		}
+	}
+	if len(ids) == 0 {
+		return collector.WorkloadInfo{}, fmt.Errorf(
+			"the plan cites no evidence for its current requests, so there is no observation to record it against")
+	}
+
+	var found *collector.WorkloadInfo
+	for _, id := range ids {
+		w, ok := tools.Discovered(id, p.Target.Kind, p.Target.Namespace, p.Target.Name)
+		if !ok {
+			continue
+		}
+		if found != nil && (found.UID != w.UID || found.ResourceVersion != w.ResourceVersion) {
+			return collector.WorkloadInfo{}, fmt.Errorf(
+				"the plan's figures cite observations of different states of %s %s/%s (uid %s and %s); "+
+					"nothing here can choose between them",
+				p.Target.Kind, p.Target.Namespace, p.Target.Name, found.UID, w.UID)
+		}
+		copied := w
+		found = &copied
+	}
+	if found == nil {
+		return collector.WorkloadInfo{}, fmt.Errorf(
+			"no execution metadata was recorded for %s %s/%s alongside the evidence the plan cites",
+			p.Target.Kind, p.Target.Namespace, p.Target.Name)
+	}
+	if found.UID == "" || found.ResourceVersion == "" {
+		return collector.WorkloadInfo{}, fmt.Errorf("%s %s/%s was collected without execution metadata",
+			p.Target.Kind, p.Target.Namespace, p.Target.Name)
+	}
+	return *found, nil
+}
+
+func targetOf(w collector.WorkloadInfo) state.TargetRef {
+	return state.TargetRef{Kind: w.Kind, Namespace: w.Namespace, Name: w.Name,
+		UID: w.UID, ResourceVersion: w.ResourceVersion, Generation: w.Generation}
+}
+
+func preStateOf(w collector.WorkloadInfo) []state.ContainerState {
+	out := make([]state.ContainerState, 0, len(w.Containers))
+	for _, c := range w.Containers {
+		out = append(out, state.ContainerState{Name: c.Name,
+			CPURequest: c.CPURequest, CPULimit: c.CPULimit,
+			MemoryRequest: c.MemoryRequest, MemoryLimit: c.MemoryLimit,
+			Presence: &state.RequestPresence{
+				CPU: c.CPURequestSet, Memory: c.MemoryRequestSet}})
+	}
+	return out
 }
 
 // runFault maps a failed run to one of a fixed set of categories. Run wraps

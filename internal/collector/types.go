@@ -75,7 +75,11 @@ type WorkloadInfo struct {
 	UID string
 	// ResourceVersion is opaque. Kubernetes documents it as a value clients pass
 	// back unmodified and must not parse or compare for ordering.
-	ResourceVersion       string
+	ResourceVersion string
+	// Generation is the sequence number of the desired state, which is what a
+	// plan is about. A later execution compares this rather than the resource
+	// version, which moves on status writes the plan is not about.
+	Generation            int64
 	Replicas              int32
 	HasLocalStorage       bool
 	HasGPU                bool
@@ -105,6 +109,12 @@ type ContainerSpec struct {
 	CPULimit      int64 // millicores
 	MemoryRequest int64 // bytes
 	MemoryLimit   int64 // bytes
+
+	// A request that is absent and one of zero both arrive as zero above.
+	// These say which it was, per resource, so a later check can tell a
+	// changed manifest from an unchanged figure.
+	CPURequestSet    bool
+	MemoryRequestSet bool
 }
 
 type ClusterInfo struct {

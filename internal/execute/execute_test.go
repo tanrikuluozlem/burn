@@ -53,7 +53,16 @@ func testPlan() *plan.Plan {
 
 func target() state.TargetRef {
 	return state.TargetRef{Kind: "Deployment", Namespace: "prod", Name: "api",
-		UID: "uid-1", ResourceVersion: "80021"}
+		UID: "uid-1", ResourceVersion: "80021", Generation: 4}
+}
+
+// live is the workload as the cluster reports it now, matching preState. A
+// dispatch is refused without it, so every fixture that expects to proceed
+// must supply it.
+func live() []state.ContainerRequests {
+	return []state.ContainerRequests{{Name: "api",
+		CPU: state.ResourceValue{Present: true, Quantity: "2"},
+		Mem: state.ResourceValue{Present: true, Quantity: "4Gi"}}}
 }
 
 func source() gitops.Source {
@@ -62,7 +71,8 @@ func source() gitops.Source {
 
 func preState() []state.ContainerState {
 	return []state.ContainerState{{Name: "api", CPURequest: 2000, CPULimit: 4000,
-		MemoryRequest: 4 << 30, MemoryLimit: 8 << 30}}
+		MemoryRequest: 4 << 30, MemoryLimit: 8 << 30,
+		Presence: &state.RequestPresence{CPU: true, Memory: true}}}
 }
 
 func policyConfig() policy.Config {
@@ -98,6 +108,9 @@ func approvedOf(t *testing.T, store state.Store, p *plan.Plan, pre []state.Conta
 		t.Fatal(err)
 	}
 	r.Baseline = state.UnavailableBaseline(at(), state.BaselineScope{Cluster: true}, "athena not configured")
+	// The cluster named a manager when the plan was recorded, and resolution()
+	// reports the same one, so continuity holds unless a case moves it.
+	r.Ownership = &state.OwnershipRef{Controller: "argocd", Application: "shop"}
 
 	a, err := policy.Grant(policy.Evaluate(policyConfig(), subject(), p), p, target().UID, "operator", at(), time.Hour)
 	if err != nil {
@@ -126,13 +139,14 @@ func approvedOf(t *testing.T, store state.Store, p *plan.Plan, pre []state.Conta
 	}
 
 	return r, Preflight{Run: r, Policy: policyConfig(), Subject: subject(),
-		Current: target(), Mapping: resolution(), Operation: op}
+		Current: target(), Mapping: resolution(), Operation: op, Live: live()}
 }
 
 func resolution() *gitops.Resolution {
 	return &gitops.Resolution{
 		Workload:  gitops.WorkloadKey{Namespace: "prod", Kind: "Deployment", Name: "api"},
-		TargetUID: target().UID, Source: source()}
+		TargetUID: target().UID, Source: source(),
+		Ownership: gitops.Ownership{Controller: "argocd", Application: "shop"}}
 }
 
 func TestDispatchSucceedsForAnApprovedRun(t *testing.T) {
@@ -183,7 +197,27 @@ func TestDispatchEnforcesEveryPreflightRefusal(t *testing.T) {
 		}, "not \"approved\""},
 		{"no baseline", func(p *Preflight, r *state.Run) { r.Baseline = nil }, "no financial baseline"},
 		{"object replaced", func(p *Preflight, r *state.Run) { p.Current.UID = "uid-2" }, "replaced"},
-		{"object moved", func(p *Preflight, r *state.Run) { p.Current.ResourceVersion = "80099" }, "resource version moved"},
+		// The resource version moving is no longer a refusal: it moves on any
+		// write to the object, status included. The desired state is what a plan
+		// is about, so these replace that case with stricter ones.
+		{"desired state moved", func(p *Preflight, r *state.Run) { p.Current.Generation = 5 },
+			"generation 4 became 5"},
+		{"no generation reported now", func(p *Preflight, r *state.Run) { p.Current.Generation = 0 },
+			"reports no generation now"},
+		{"live evidence missing", func(p *Preflight, r *state.Run) { p.Live = nil },
+			"was not read back"},
+		{"live requests moved", func(p *Preflight, r *state.Run) {
+			p.Live = []state.ContainerRequests{{Name: "api",
+				CPU: state.ResourceValue{Present: true, Quantity: "1"},
+				Mem: state.ResourceValue{Present: true, Quantity: "4Gi"}}}
+		}, "the workload changed under the plan"},
+		{"live request withdrawn", func(p *Preflight, r *state.Run) {
+			p.Live = []state.ContainerRequests{{Name: "api",
+				Mem: state.ResourceValue{Present: true, Quantity: "4Gi"}}}
+		}, "the workload changed under the plan"},
+		{"container gone", func(p *Preflight, r *state.Run) {
+			p.Live = []state.ContainerRequests{{Name: "sidecar"}}
+		}, "no longer part of"},
 		{"policy now refuses", func(p *Preflight, r *state.Run) { p.Policy.Namespaces = nil }, "policy refused"},
 		{"mapping for another object", func(p *Preflight, r *state.Run) { p.Mapping.TargetUID = "uid-2" }, "another object"},
 		{"operation names another repo", func(p *Preflight, r *state.Run) {
@@ -554,5 +588,88 @@ func TestDispatchPreservesUnrelatedConfiguration(t *testing.T) {
 	}
 	if cs[1].(map[string]any)["resources"] != nil {
 		t.Error("the untouched container gained resources")
+	}
+}
+
+// A Deployment's resource version moves whenever anything about the object is
+// written, status included. A plan built on its desired state must survive
+// that, or every recorded run becomes undispatchable for reasons that have
+// nothing to do with the change it proposes.
+func TestDispatchProceedsWhenOnlyTheResourceVersionMoved(t *testing.T) {
+	store := newStore(t)
+	_, pf := approved(t, store, preState())
+	s, pr := newStub(t, manifest)
+
+	moved := target()
+	moved.ResourceVersion = "80099" // a status write; generation is unchanged
+	pf.Current = moved
+
+	rec, err := Dispatch(context.Background(), pr, store, pf, clk)
+	if err != nil {
+		t.Fatalf("a status write blocked the dispatch: %v", err)
+	}
+	if rec.Status != state.OperationDispatched {
+		t.Errorf("record = %+v", rec)
+	}
+	if s.mutations() == 0 {
+		t.Error("nothing was written")
+	}
+}
+
+// The recorded target is evidence of the read the plan was built on. Dispatch
+// must not rewrite it to whatever the cluster says now.
+func TestDispatchLeavesTheRecordedResourceVersionAlone(t *testing.T) {
+	store := newStore(t)
+	r, pf := approved(t, store, preState())
+	_, pr := newStub(t, manifest)
+
+	moved := target()
+	moved.ResourceVersion = "80099"
+	pf.Current = moved
+
+	if _, err := Dispatch(context.Background(), pr, store, pf, clk); err != nil {
+		t.Fatal(err)
+	}
+	back, err := store.Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.Target != target() {
+		t.Errorf("the recorded target was rewritten: %+v, want %+v", back.Target, target())
+	}
+}
+
+// A record written before generation was recorded carries no desired-state
+// evidence. It must fail closed rather than be treated as matching.
+func TestPreflightRefusesARecordWithNoGeneration(t *testing.T) {
+	store := newStore(t)
+	r, pf := approved(t, store, preState())
+
+	stripped := *r
+	stripped.Target.Generation = 0
+	pf.Run = &stripped
+	pf.Now = at()
+
+	err := pf.Check()
+	if !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("err = %v, want %v", err, ErrNotEligible)
+	}
+	if !strings.Contains(err.Error(), "predates the desired-state check") {
+		t.Errorf("the refusal does not say why: %v", err)
+	}
+}
+
+// "2" and "2000m" are one request written two ways, and admission may rewrite
+// one into the other. That is not the workload changing under the plan.
+func TestPreflightAcceptsAnEquivalentQuantitySpelling(t *testing.T) {
+	store := newStore(t)
+	_, pf := approved(t, store, preState())
+	pf.Live = []state.ContainerRequests{{Name: "api",
+		CPU: state.ResourceValue{Present: true, Quantity: "2000m"},
+		Mem: state.ResourceValue{Present: true, Quantity: "4096Mi"}}}
+	pf.Now = at()
+
+	if err := pf.Check(); err != nil {
+		t.Errorf("an equivalent spelling was refused: %v", err)
 	}
 }

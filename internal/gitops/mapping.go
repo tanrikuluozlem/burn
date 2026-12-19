@@ -56,6 +56,22 @@ func (k WorkloadKey) String() string { return k.Kind + " " + k.Namespace + "/" +
 type Rule struct {
 	Workload WorkloadKey `json:"workload"`
 	Source   Source      `json:"source"`
+	// Expect is what the operator says manages this workload. It is optional;
+	// stated, it is checked against the cluster's own markers, and a
+	// disagreement refuses rather than being resolved in either direction.
+	// Markers still never choose a repository.
+	Expect ExpectedOwnership `json:"expect,omitempty"`
+}
+
+// ExpectedOwnership is the operator's statement, written in the mapping file
+// rather than read from the cluster.
+type ExpectedOwnership struct {
+	Controller  string `json:"controller,omitempty"`
+	Application string `json:"application,omitempty"`
+}
+
+func (e ExpectedOwnership) ownership() Ownership {
+	return Ownership{Controller: e.Controller, Application: e.Application}
 }
 
 // Config is the whole mapping. Its zero value maps nothing, so an unmapped
@@ -247,18 +263,26 @@ func (c Config) Resolve(k WorkloadKey, targetUID string, labels, annotations map
 		return nil, fmt.Errorf("%w: %d rules claim %s", ErrAmbiguous, len(found), k)
 	}
 
-	return &Resolution{
+	res := &Resolution{
 		Workload:  k,
 		TargetUID: targetUID,
 		Source:    found[0].Source,
 		Ownership: ReadOwnership(labels, annotations, k),
-	}, nil
+	}
+	if err := res.CheckOwnership(found[0].Expect.ownership()); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // CheckOwnership reports a disagreement between the mapping and what the
 // cluster says manages the workload. A mismatch is surfaced so a human
 // decides, because believing the marker is how an attacker redirects a change.
 func (r *Resolution) CheckOwnership(expected Ownership) error {
+	if expected.Controller != "" && expected.Controller != r.Ownership.Controller {
+		return fmt.Errorf("%w: the mapping expects %s to be managed by %q and the cluster reports %q",
+			ErrConflict, r.Workload, expected.Controller, r.Ownership.Controller)
+	}
 	if expected.Application == "" {
 		return nil // the operator stated no expectation
 	}

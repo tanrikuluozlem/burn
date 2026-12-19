@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/tanrikuluozlem/burn/internal/advisor"
@@ -45,10 +47,101 @@ type Config struct {
 type Tools struct {
 	cfg     Config
 	pricing *pricing.CloudPricingProvider
+
+	// discovered holds the execution metadata of the workloads each analysis
+	// read, keyed by the evidence record that analysis produced. Keying by
+	// workload name would let a later observation of a recreated object answer
+	// for a plan built on an earlier one.
+	//
+	// It is deliberately outside the evidence ledger: the model never sees a
+	// uid, a label or a container block, and the execution path needs the
+	// identity the investigation actually looked at.
+	//
+	// reconciled holds the billing reconciliation each Reconcile call
+	// produced, keyed the same way and for the same reason.
+	mu         sync.Mutex
+	discovered map[string]observation
+	reconciled map[string]Reconciliation
+}
+
+// observation is the execution metadata one analysis read.
+//
+// An evidence id is a content address of what the model sees, which excludes
+// uids and resource versions, so two analyses of a workload recreated with the
+// same figures share an id while naming different objects. ambiguous marks
+// that collision and Discovered then answers nothing, because which object the
+// figures came from cannot be established.
+type observation struct {
+	workloads map[string]collector.WorkloadInfo
+	ambiguous bool
+}
+
+// Reconciliation is one billing observation, with the provider and data delay
+// the report itself does not carry.
+type Reconciliation struct {
+	Report     *billing.ReconciliationReport
+	Provider   string
+	DelayHours int
 }
 
 func NewTools(cfg Config, pp *pricing.CloudPricingProvider) *Tools {
-	return &Tools{cfg: cfg, pricing: pp}
+	return &Tools{cfg: cfg, pricing: pp,
+		discovered: map[string]observation{},
+		reconciled: map[string]Reconciliation{}}
+}
+
+// Discovered returns the execution metadata recorded alongside one evidence
+// record.
+func (t *Tools) Discovered(evidenceID, kind, namespace, name string) (collector.WorkloadInfo, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	obs, ok := t.discovered[evidenceID]
+	if !ok || obs.ambiguous {
+		return collector.WorkloadInfo{}, false
+	}
+	w, ok := obs.workloads[workloadKey(namespace, kind, name)]
+	return w, ok
+}
+
+// Reconciled returns the billing observation behind one evidence record, so a
+// baseline can carry what the provider billed.
+func (t *Tools) Reconciled(evidenceID string) (Reconciliation, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.reconciled[evidenceID]
+	return r, ok
+}
+
+func (t *Tools) recordReconciliation(evidenceID string, r Reconciliation) {
+	if evidenceID == "" || r.Report == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reconciled[evidenceID] = r
+}
+
+func (t *Tools) record(evidenceID string, info *collector.ClusterInfo) {
+	if info == nil || evidenceID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	seen := make(map[string]collector.WorkloadInfo, len(info.Workloads))
+	for _, w := range info.Workloads {
+		seen[workloadKey(w.Namespace, w.Kind, w.Name)] = w
+	}
+	// An id already holding different metadata is a collision: keep the first
+	// and mark the entry so neither answers. Overwriting would let a later
+	// reading stand in for the one a plan was built on.
+	if prev, ok := t.discovered[evidenceID]; ok {
+		if !reflect.DeepEqual(prev.workloads, seen) {
+			prev.ambiguous = true
+			t.discovered[evidenceID] = prev
+		}
+		return
+	}
+	t.discovered[evidenceID] = observation{workloads: seen}
 }
 
 func (t *Tools) Analyze(ctx context.Context, in AnalyzeInput) ([]plan.Evidence, error) {
@@ -71,6 +164,9 @@ func (t *Tools) Analyze(ctx context.Context, in AnalyzeInput) ([]plan.Evidence, 
 	if err != nil {
 		return nil, err
 	}
+	// The snapshot is bound to this evidence record, so a later analysis of a
+	// recreated workload cannot answer for a plan built on this one.
+	t.record(workloads.ID, info)
 	return []plan.Evidence{cost, savings, workloads}, nil
 }
 
@@ -156,6 +252,8 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 	if err != nil {
 		return nil, err
 	}
+	t.recordReconciliation(e.ID, Reconciliation{
+		Report: result, Provider: provider, DelayHours: t.cfg.DataDelayHours})
 	return []plan.Evidence{e}, nil
 }
 

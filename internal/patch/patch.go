@@ -49,8 +49,11 @@ type Patch struct {
 	Document []byte
 	// Container is the one container the change applies to.
 	Container string
-	// Target includes the resource version the patch was written against. A later
-	// applier re-reads and refuses on a mismatch; nothing is applied here.
+	// Target is the object the patch was written against, carried whole.
+	// Nothing is applied here; the dispatch gate re-reads the workload and
+	// refuses when its desired state or its recorded requests have moved. The
+	// resource version travels as evidence of that read and is not compared,
+	// because it moves on any write to the object, status included.
 	Target state.TargetRef
 	// PreState is what the container held before, carried so a revert has the
 	// values without re-reading a cluster that may have moved on.

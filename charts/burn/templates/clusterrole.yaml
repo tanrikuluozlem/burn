@@ -29,4 +29,11 @@ rules:
     resources:
       - poddisruptionbudgets
     verbs: ["get", "list", "watch"]
+  # Execution policy refuses a workload under a HorizontalPodAutoscaler unless
+  # the operator allows it. Without this read the question cannot be answered
+  # and approval fails closed.
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    verbs: ["get", "list", "watch"]
 {{- end }}

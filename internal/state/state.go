@@ -108,14 +108,31 @@ func CanTransition(from, to Phase) bool {
 // name is a different object.
 //
 // ResourceVersion is opaque. Kubernetes documents it as a value clients pass
-// back unmodified and must not parse. Burn uses it to tell unchanged from
-// changed, never to order two versions.
+// back unmodified and must not parse. It moves whenever anything about the
+// object is written, status included, so it is kept as evidence of the exact
+// read a plan was built on and is never a precondition for execution.
+//
+// Generation is the sequence number of the desired state, so it is the
+// equality test for "is this still the workload the plan was built against".
+// Verified against kubernetes v1.37.3: rest.BeforeUpdate restores the old
+// generation before any strategy runs, so no client can move it; Deployment,
+// StatefulSet and DaemonSet are created at 1 and incremented only when the
+// spec differs (Deployment: also annotations); their status strategies never
+// touch it.
+//
+// It is not a complete metadata check. A label change does not move it for
+// StatefulSet or DaemonSet, which is why ownership and destination are checked
+// separately.
 type TargetRef struct {
 	Kind            string `json:"kind"`
 	Namespace       string `json:"namespace"`
 	Name            string `json:"name"`
 	UID             string `json:"uid"`
 	ResourceVersion string `json:"resource_version"`
+	// Zero means not recorded: a live object of the supported kinds never
+	// reports 0. omitempty so a record written before this field existed still
+	// decodes and stays inspectable; SameDesiredState refuses it.
+	Generation int64 `json:"generation,omitempty"`
 }
 
 func (t TargetRef) String() string {
@@ -128,10 +145,38 @@ func (t TargetRef) SameObject(other TargetRef) bool {
 	return t.UID != "" && t.UID == other.UID
 }
 
-// Unchanged is an equality test on an opaque value, never an ordering one.
+// Unchanged is an equality test on an opaque value, never an ordering one. It
+// asks the stricter question than SameDesiredState — the identical object
+// version — and is reporting rather than a gate.
 func (t TargetRef) Unchanged(other TargetRef) bool {
 	return t.SameObject(other) && t.ResourceVersion != "" &&
 		t.ResourceVersion == other.ResourceVersion
+}
+
+// SameDesiredState answers whether other is still the workload this reference
+// was recorded against: the same object, with the same desired state.
+//
+// A record carrying no generation fails closed: it predates Burn recording
+// one, and the evidence cannot be reconstructed afterwards.
+func (t TargetRef) SameDesiredState(other TargetRef) error {
+	if !t.SameObject(other) {
+		return fmt.Errorf("%s is no longer the object this run is about: it carried uid %q and now "+
+			"carries %q, so it was replaced", t, t.UID, other.UID)
+	}
+	if t.Generation <= 0 {
+		return fmt.Errorf("%s was recorded without a generation, so it predates the desired-state "+
+			"check and cannot be executed; record the plan again", t)
+	}
+	if other.Generation <= 0 {
+		return fmt.Errorf("%s reports no generation now, so its desired state cannot be compared "+
+			"with the one the plan was built against", t)
+	}
+	if t.Generation != other.Generation {
+		return fmt.Errorf("%s changed since the plan was built against it: generation %d became %d, "+
+			"so the desired state the plan read is not the one in the cluster",
+			t, t.Generation, other.Generation)
+	}
+	return nil
 }
 
 // Validate is exported because rollout verification is asked about a target
@@ -150,12 +195,138 @@ func (t TargetRef) Validate() error {
 
 // ContainerState is one container's resource block as it stood before any
 // change, recorded when the plan was validated and never recomputed.
+//
+// Quantities are millicores and bytes, where an absent request and one of zero
+// are both zero; Presence tells them apart.
 type ContainerState struct {
 	Name          string `json:"name"`
 	CPURequest    int64  `json:"cpu_request_millicores"`
 	CPULimit      int64  `json:"cpu_limit_millicores"`
 	MemoryRequest int64  `json:"memory_request_bytes"`
 	MemoryLimit   int64  `json:"memory_limit_bytes"`
+
+	// A pointer because its absence is itself evidence: a record written before
+	// presence was recorded cannot say, and reading it as "absent" would invent
+	// history. Such a record stays readable and fails closed for execution.
+	Presence *RequestPresence `json:"request_presence,omitempty"`
+}
+
+// RequestPresence records which requests a container set, per resource.
+type RequestPresence struct {
+	CPU    bool `json:"cpu"`
+	Memory bool `json:"memory"`
+}
+
+// OwnershipRef is the cluster's own claim about who manages a workload,
+// recorded as plain text so durable state does not depend on the package that
+// interprets markers.
+type OwnershipRef struct {
+	Controller  string `json:"controller,omitempty"`
+	Application string `json:"application,omitempty"`
+	// Conflicted means more than one controller claimed the workload. The
+	// application name is then withheld, because there is no single answer.
+	Conflicted bool `json:"conflicted,omitempty"`
+}
+
+func (o OwnershipRef) String() string {
+	switch {
+	case o.Conflicted:
+		return "claimed by more than one controller"
+	case o.Controller != "" && o.Application != "":
+		return o.Controller + " application " + o.Application
+	case o.Application != "":
+		return "application " + o.Application
+	case o.Controller != "":
+		return o.Controller
+	}
+	return "nothing"
+}
+
+// Matches answers whether the cluster still says what it said when the plan
+// was recorded.
+//
+// A record with no ownership evidence fails closed. A workload nobody claimed
+// then and nobody claims now matches, so an unmanaged workload is not refused
+// for lacking markers.
+//
+// A workload claimed by more than one controller is refused whichever way it
+// was recorded: Burn proposes a change to one repository's copy of a manifest
+// and cannot establish whose copy that is.
+func (o *OwnershipRef) Matches(now OwnershipRef) error {
+	if o == nil {
+		return fmt.Errorf("this run was recorded before the cluster's ownership markers were, " +
+			"so a change of manager since cannot be ruled out; record the plan again")
+	}
+	if now.Conflicted || o.Conflicted {
+		return fmt.Errorf("more than one controller claims this workload (recorded: %s, now: %s), "+
+			"so which repository's copy of the manifest governs it cannot be established", o, now)
+	}
+	if *o != now {
+		return fmt.Errorf("the cluster said this workload was managed by %s when the plan was "+
+			"recorded and now says %s; a change of manager is not something Burn resolves", o, now)
+	}
+	return nil
+}
+
+// ContainerRequests is one container's requests as the cluster reports them
+// now. Presence is kept apart from the quantity, because a container with no
+// cpu request and one asking for zero are different statements.
+type ContainerRequests struct {
+	Name string
+	CPU  ResourceValue
+	Mem  ResourceValue
+}
+
+// Presence and quantity are separate questions: a request that was absent and
+// is now explicitly zero is a changed manifest, not an unchanged figure.
+// Quantities are compared canonically, so admission rewriting "2" as "2000m"
+// is not a change.
+func (c ContainerState) MatchesLive(live ContainerRequests) error {
+	if c.Name != live.Name {
+		return fmt.Errorf("the recorded container is %q and the workload now has %q", c.Name, live.Name)
+	}
+	if c.Presence == nil {
+		return fmt.Errorf("container %q was recorded before request presence was, so whether it set "+
+			"each request cannot be established; record the plan again", c.Name)
+	}
+	for _, f := range []struct {
+		what     string
+		recorded int64
+		was      bool
+		now      ResourceValue
+		scale    func(resource.Quantity) int64
+	}{
+		{"cpu request", c.CPURequest, c.Presence.CPU, live.CPU,
+			func(q resource.Quantity) int64 { return q.MilliValue() }},
+		{"memory request", c.MemoryRequest, c.Presence.Memory, live.Mem,
+			func(q resource.Quantity) int64 { return q.Value() }},
+	} {
+		if f.was != f.now.Present {
+			return fmt.Errorf("container %q %s the %s when the plan was built and %s it now; "+
+				"the workload changed under the plan",
+				c.Name, setOrNot(f.was), f.what, setOrNot(f.now.Present))
+		}
+		if !f.was {
+			continue // neither set it; there is no figure to compare
+		}
+		q, err := resource.ParseQuantity(f.now.Quantity)
+		if err != nil {
+			return fmt.Errorf("the workload's %s %q cannot be read as a quantity: %w",
+				f.what, f.now.Quantity, err)
+		}
+		if now := f.scale(q); now != f.recorded {
+			return fmt.Errorf("container %q had %s %d when the plan was built and now reports %s (%d); "+
+				"the workload changed under the plan", c.Name, f.what, f.recorded, f.now, now)
+		}
+	}
+	return nil
+}
+
+func setOrNot(set bool) string {
+	if set {
+		return "set"
+	}
+	return "did not set"
 }
 
 // Transition is one move, kept so a run reads back as a history rather than a
@@ -184,6 +355,14 @@ type Run struct {
 	PreState []ContainerState `json:"pre_state"`
 
 	Baseline *Baseline `json:"baseline,omitempty"`
+
+	// Ownership is what the cluster said managed the workload when the plan
+	// was recorded. An observation, never a permission: it selects no
+	// repository, grants no authority, and is read only to notice the answer
+	// changed. Nil means the record predates ownership being recorded; an
+	// empty value means the cluster was asked and said nothing, which is a
+	// legitimate unmanaged workload.
+	Ownership *OwnershipRef `json:"ownership,omitempty"`
 
 	// Approval is absent until an operator grants one. Its absence is the
 	// default answer to "may this be executed".

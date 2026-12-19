@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -192,7 +193,6 @@ func TestNewRefusesIncompleteConfiguration(t *testing.T) {
 	}{
 		{"no state root", func(c *Config) { c.StateRoot = "" }},
 		{"no operator identity", func(c *Config) { c.Operator = "" }},
-		{"no credential", func(c *Config) { c.Token = github.Secret{} }},
 		{"mapping that does not validate", func(c *Config) {
 			c.Mapping = gitops.Config{Rules: []gitops.Rule{{Workload: gitops.WorkloadKey{Namespace: "prod"}}}}
 		}},
@@ -466,27 +466,43 @@ func TestRecordedProviderFailureCarriesNoCredential(t *testing.T) {
 	}
 }
 
-func TestAReaderFailureIsNotAnUnverifiedSuccess(t *testing.T) {
-	store, id := dispatched(t, t.TempDir())
-	r := &fakeReader{err: fmt.Errorf("synthetic cluster read failure")}
-	if _, err := boundary(store, r, nil).Outcome(context.Background(), id); err == nil {
-		t.Error("Outcome reported despite a failed cluster read")
-	}
-}
-
-func TestNewRefusesAnUnreadableKubeconfig(t *testing.T) {
-	cfg := goodConfig(t.TempDir())
-	cfg.Kubeconfig = t.TempDir() + "/there-is-no-kubeconfig-here"
+// A kubeconfig that cannot be read does not prevent reading records. The
+// failure is reported by the operations that need a cluster, naming the reason.
+func TestAnUnreadableKubeconfigDefersToTheOperationsThatNeedIt(t *testing.T) {
+	root := t.TempDir()
+	cfg := goodConfig(root)
+	cfg.Kubeconfig = filepath.Join(root, "there-is-no-kubeconfig-here")
 
 	b, err := New(cfg)
-	if err == nil {
-		t.Fatal("New built a boundary without a cluster to read")
+	if err != nil {
+		t.Fatalf("New refused a boundary that can still read records: %v", err)
 	}
-	if b != nil {
-		t.Error("New returned a boundary alongside an error")
+	if _, err := b.Runs(); err != nil {
+		t.Errorf("listing records needed a cluster: %v", err)
 	}
-	if strings.Contains(err.Error(), syntheticToken) {
-		t.Errorf("the construction error carried the credential: %v", err)
+
+	store, id := dispatched(t, root)
+	b.store = store
+	for name, call := range map[string]func() error{
+		"Verify":  func() error { _, err := b.Verify(context.Background(), id); return err },
+		"Outcome": func() error { _, err := b.Outcome(context.Background(), id); return err },
+		"Settle":  func() error { _, err := b.Settle(context.Background(), id); return err },
+		"Approve": func() error {
+			_, err := b.Approve(context.Background(), id, time.Hour, strings.Repeat("0", 64))
+			return err
+		},
+	} {
+		err := call()
+		if err == nil {
+			t.Errorf("%s proceeded without a cluster", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "kubernetes client") {
+			t.Errorf("%s did not name the reason: %v", name, err)
+		}
+		if strings.Contains(err.Error(), syntheticToken) {
+			t.Errorf("%s carried the credential", name)
+		}
 	}
 }
 
@@ -591,5 +607,67 @@ func TestNewBuildsTheBoundaryOffline(t *testing.T) {
 		if strings.Contains(s, syntheticToken) {
 			t.Error("the constructed boundary rendered the credential")
 		}
+	}
+}
+
+// A boundary without a credential records and inspects runs, and refuses every
+// operation that would reach the Git host.
+func TestWithoutACredentialRemoteOperationsRefuse(t *testing.T) {
+	root := t.TempDir()
+	store, id := dispatched(t, root)
+	b := boundary(store, &fakeReader{w: carrying("uid-1")}, nil)
+
+	if _, err := b.Reconcile(context.Background(), id); err == nil {
+		t.Error("Reconcile reached the Git host with no credential configured")
+	}
+	if _, err := b.ReconcileRollback(context.Background(), id); err == nil {
+		t.Error("ReconcileRollback reached the Git host with no credential configured")
+	}
+	if _, err := b.Run(id); err != nil {
+		t.Errorf("Run: %v", err)
+	}
+}
+
+// Reading what is already recorded is a local operation. Requiring a cluster
+// or a Git credential for it would make a record unreadable exactly when
+// something has gone wrong with one of them.
+func TestRecordsAreReadableWithoutAClusterOrACredential(t *testing.T) {
+	root := t.TempDir()
+	_, id := dispatched(t, root)
+
+	b, err := New(Config{
+		StateRoot: root,
+		Operator:  "operator@synthetic.invalid",
+		// No token, and a kubeconfig that does not exist.
+		Kubeconfig: filepath.Join(t.TempDir(), "absent-kubeconfig"),
+	})
+	if err != nil {
+		t.Fatalf("a boundary with no cluster and no credential could not be built: %v", err)
+	}
+
+	ids, err := b.Runs()
+	if err != nil {
+		t.Fatalf("listing records needed something it should not: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != id {
+		t.Errorf("ids = %v, want the one recorded run", ids)
+	}
+	run, err := b.Run(id)
+	if err != nil {
+		t.Fatalf("reading a record needed something it should not: %v", err)
+	}
+	if run.ID != id {
+		t.Errorf("run = %s, want %s", run.ID, id)
+	}
+
+	// The operations that genuinely need one must say which is missing, rather
+	// than failing somewhere later with a nil dependency.
+	_, err = b.Verify(context.Background(), id)
+	if !errors.Is(err, execute.ErrNotEligible) || !strings.Contains(err.Error(), "kubernetes client") {
+		t.Errorf("Verify = %v, want a refusal naming the absent cluster", err)
+	}
+	_, err = b.Reconcile(context.Background(), id)
+	if !errors.Is(err, execute.ErrNotEligible) || !strings.Contains(err.Error(), "credential") {
+		t.Errorf("Reconcile = %v, want a refusal naming the absent credential", err)
 	}
 }

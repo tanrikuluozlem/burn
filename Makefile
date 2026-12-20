@@ -16,7 +16,7 @@ lint:
 # Walk the operator execution lifecycle end to end against an in-memory Git
 # host and a fake cluster. Nothing here reaches a network or a credential.
 demo-exec:
-	go test -count=1 -race -v -run TestLifecycleEndToEndOffline ./internal/operator/
+	go test -count=1 -race -v -run 'TestLifecycleEndToEndOffline|TestWithdrawalEndToEndOffline' ./internal/operator/
 
 docker:
 	docker build -t burn:$(VERSION) .

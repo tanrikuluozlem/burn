@@ -211,6 +211,37 @@ func (s *repoStub) WriteFile(_ context.Context, _ gitops.Source, head, _ string,
 	return sha, nil
 }
 
+// ClosePullRequest closes an unmerged request, refusing a merged one and a
+// head that moved, as the real provider does.
+func (s *repoStub) ClosePullRequest(_ context.Context, src gitops.Source,
+	want execute.PullRequestIdentity) (*execute.PullRequest, bool, error) {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.note("ClosePullRequest")
+	for _, pr := range s.prs {
+		if pr.Number != want.Number {
+			continue
+		}
+		switch {
+		case pr.Merged:
+			return nil, false, fmt.Errorf("%w: request %d is merged", execute.ErrNotEligible, want.Number)
+		case pr.HeadSHA != want.HeadSHA || pr.Head != want.Head || pr.URL != want.URL:
+			return nil, false, fmt.Errorf("%w: request %d is not the one authorized",
+				execute.ErrNotEligible, want.Number)
+		case pr.Base != src.Branch:
+			return nil, false, fmt.Errorf("%w: request %d targets %q", execute.ErrNotEligible,
+				want.Number, pr.Base)
+		case pr.Closed:
+			return pr, false, nil
+		}
+		pr.Closed = true
+		s.note("patch")
+		return pr, true, nil
+	}
+	return nil, false, fmt.Errorf("%w: no request %d", execute.ErrNotEligible, want.Number)
+}
+
 func (s *repoStub) OpenPullRequest(_ context.Context, src gitops.Source, head, _, _ string) (*execute.PullRequest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -476,4 +507,126 @@ func TestLifecycleEndToEndOffline(t *testing.T) {
 	if n := host.reached("WriteFile"); n != 2 {
 		t.Errorf("wrote %d files, want one commit per proposal", n)
 	}
+}
+
+// The other ending: a proposal nobody accepted. The same stages up to
+// dispatch, then a withdrawal instead of a merge, asserting the two endings
+// stay separate — no revert commit, no cluster change, no settlement.
+func TestWithdrawalEndToEndOffline(t *testing.T) {
+	ctx := context.Background()
+	host := newRepoStub()
+	reader := &e2eReader{cpu: "2", rv: "4210", gen: 4}
+	client := fake.NewSimpleClientset(deployment("", "4210"), pdb())
+
+	store, err := state.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tick := at()
+	clock := func() time.Time { tick = tick.Add(time.Minute); return tick }
+	b := &Boundary{store: store, client: client, reader: reader, provider: host,
+		policy: e2ePolicy(), mapping: e2eMapping(host.path),
+		operator: "operator@synthetic.invalid", now: clock}
+
+	observedCost := 412.50
+	run, err := b.Save(testPlan(), Observation{
+		Target: state.TargetRef{Kind: "Deployment", Namespace: "prod", Name: "api",
+			UID: "11111111-1111-1111-1111-111111111111", ResourceVersion: "4210", Generation: 4},
+		PreState: []state.ContainerState{{Name: "api", CPURequest: 2000,
+			Presence: &state.RequestPresence{CPU: true}}},
+		Ownership: &state.OwnershipRef{Application: "shop"},
+		Baseline: &state.Baseline{CapturedAt: at(), Availability: state.AvailabilityObserved,
+			Provider: "aws", Scope: state.BaselineScope{Cluster: true},
+			ObservedCost: &observedCost, EvidenceID: "evidence-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := run.ID
+
+	prop, err := b.Prepare(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Approve(ctx, id, time.Hour, prop.Digest); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := b.Apply(ctx, id)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	t.Logf("1. dispatched: pull request %d, branch %s", rec.PRNumber, execute.BranchName(id))
+
+	r, err := b.Reconcile(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Finding != execute.FindingVerified {
+		t.Fatalf("reconciliation = %s: %s", r.Finding, r.Detail)
+	}
+	t.Logf("2. reconciled: %s", r.Finding)
+
+	// The operator decides against it. Nobody merges anything.
+	withdrawn, err := b.Withdraw(ctx, id)
+	if err != nil {
+		t.Fatalf("Withdraw: %v", err)
+	}
+	if withdrawn.Status != state.OperationWithdrawn {
+		t.Fatalf("status = %q", withdrawn.Status)
+	}
+	t.Logf("3. withdrawn: request %d closed unmerged", withdrawn.PRNumber)
+
+	// The base branch never moved and the manifest is untouched.
+	if host.contentAt("commit-base") != e2eManifest {
+		t.Error("the base commit changed during a withdrawal")
+	}
+	if host.reached("WriteFile") != 1 || host.reached("OpenPullRequest") != 1 {
+		t.Errorf("a withdrawal wrote again: %d commits, %d requests",
+			host.reached("WriteFile"), host.reached("OpenPullRequest"))
+	}
+	// The branch is left in place as the audit trail.
+	if host.headOf(execute.BranchName(id)) == "" {
+		t.Error("the operation branch was deleted")
+	}
+
+	final, err := b.Run(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Phase != state.PhaseAbandoned {
+		t.Errorf("phase = %q, want %q", final.Phase, state.PhaseAbandoned)
+	}
+	// Withdrawal is not rollback: no rollback record, no second authorization.
+	if final.Rollback != nil || final.RollbackApproval != nil {
+		t.Error("a withdrawal created rollback artifacts")
+	}
+	// Nor is it a financial outcome: the baseline stands, unsettled.
+	if final.Baseline == nil || final.Baseline.Availability != state.AvailabilityObserved {
+		t.Errorf("the billing evidence was disturbed: %+v", final.Baseline)
+	}
+	// The authorization and the request's identity remain auditable, and the
+	// record states the evidence: a close was sent and the request is closed.
+	if final.Approval == nil || final.Operation.PRNumber != rec.PRNumber {
+		t.Error("the audit trail was not preserved")
+	}
+	if !final.Operation.Did(state.StepClosed) {
+		t.Error("Burn's own closure was not recorded as its step")
+	}
+	if n := len(final.History); n == 0 || !strings.Contains(final.History[n-1].Note, "a close was sent") {
+		t.Error("the history does not record what was done")
+	}
+	t.Logf("4. settled nothing, rolled back nothing; the run ended as %s", final.Phase)
+
+	// Repeating it changes nothing further.
+	again, err := b.Withdraw(ctx, id)
+	if err != nil {
+		t.Fatalf("a repeated withdrawal failed: %v", err)
+	}
+	if again.Revision != withdrawn.Revision {
+		t.Errorf("a repeated withdrawal moved the record: %d -> %d", withdrawn.Revision, again.Revision)
+	}
+	if n := host.reached("ClosePullRequest"); n != 1 {
+		t.Errorf("the host was asked to close %d times, want one", n)
+	}
+	t.Logf("5. repeated withdrawal: no further mutation (%d close sent)", host.reached("ClosePullRequest"))
 }

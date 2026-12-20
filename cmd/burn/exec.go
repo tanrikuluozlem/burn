@@ -114,6 +114,7 @@ func init() {
 		"observe the rollback's own artifacts instead of the forward operation's")
 	execSub("verify", "Acquire fresh rollout evidence for a run's change", runExecVerify)
 	execSub("outcome", "Report the operational and financial outcome", runExecOutcome)
+	execSub("withdraw", "Close this run's unmerged pull request and end the run", runExecWithdraw)
 	execSub("rollback", "Execute the authorized rollback", runExecRollback)
 	execSub("settle", "Settle the rollback lifecycle from acquired evidence", runExecSettle)
 
@@ -428,6 +429,21 @@ func runExecRollbackApprove(_ *cobra.Command, args []string) error {
 		"expires_at":                run.RollbackApproval.ExpiresAt.Format(time.RFC3339),
 	}, "rollback approved for %s, bound to operation %s",
 		run.ID[:12], run.RollbackApproval.OperationDigest[:12])
+}
+
+func runExecWithdraw(_ *cobra.Command, args []string) error {
+	b, err := execBoundary()
+	if err != nil {
+		return err
+	}
+	ctx, stop := execSignalContext()
+	defer stop()
+	rec, err := b.Withdraw(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	return emit(rec, "withdrawn: %s\nrequest %d is closed unmerged; the branch is left in place",
+		rec.Status, rec.PRNumber)
 }
 
 func runExecRollback(_ *cobra.Command, args []string) error {

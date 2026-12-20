@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -367,6 +368,72 @@ func (p *httpProvider) readLinked(ctx context.Context, path string, out any) (st
 	return resp.Header.Get("Link"), json.NewDecoder(resp.Body).Decode(out)
 }
 
+func (p *httpProvider) ClosePullRequest(ctx context.Context, src gitops.Source,
+	want PullRequestIdentity) (*PullRequest, bool, error) {
+
+	path := "/repos/org/infra/pulls/" + strconv.Itoa(want.Number)
+	resp, err := p.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	var before PullRequest
+	json.NewDecoder(resp.Body).Decode(&before)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("%w: read request %d: status %d",
+			ErrAmbiguousOutcome, want.Number, resp.StatusCode)
+	}
+	if before.Merged {
+		return nil, false, fmt.Errorf("%w: request %d is merged", ErrNotEligible, want.Number)
+	}
+	if err := sameAtClose(&before, want, src); err != nil {
+		return nil, false, err
+	}
+	if before.Closed {
+		return &before, false, nil
+	}
+
+	resp, err = p.do(ctx, http.MethodPatch, path, map[string]string{"state": "closed"})
+	if err != nil {
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out PullRequest
+		json.NewDecoder(resp.Body).Decode(&out)
+		if out.Merged || !out.Closed {
+			return nil, true, fmt.Errorf("%w: request %d is not closed after a close",
+				ErrAmbiguousOutcome, want.Number)
+		}
+		return &out, true, nil
+	case http.StatusUnprocessableEntity:
+		return nil, true, fmt.Errorf("%w: close refused", ErrRemoteRefused)
+	case http.StatusConflict:
+		return nil, true, fmt.Errorf("%w: the request moved", ErrRemoteConflict)
+	}
+	return nil, true, fmt.Errorf("%w: close: status %d", ErrAmbiguousOutcome, resp.StatusCode)
+}
+
+// sameAtClose mirrors the real provider's check at its final read.
+func sameAtClose(got *PullRequest, want PullRequestIdentity, src gitops.Source) error {
+	switch {
+	case got.Number != want.Number:
+		return fmt.Errorf("%w: read %d, got %d", ErrAmbiguousOutcome, want.Number, got.Number)
+	case got.URL == "" || got.URL != want.URL:
+		return fmt.Errorf("%w: request %d is at %q, not %q", ErrNotEligible, want.Number, got.URL, want.URL)
+	case got.Head == "" || got.Head != want.Head:
+		return fmt.Errorf("%w: request %d is from %q, not %q", ErrNotEligible, want.Number, got.Head, want.Head)
+	case got.HeadSHA == "" || got.HeadSHA != want.HeadSHA:
+		return fmt.Errorf("%w: request %d is at %q, not %q", ErrNotEligible, want.Number, got.HeadSHA, want.HeadSHA)
+	case got.Base == "" || got.Base != src.Branch:
+		return fmt.Errorf("%w: request %d targets %q, not %q", ErrNotEligible, want.Number, got.Base, src.Branch)
+	case got.RepoURL == "":
+		return fmt.Errorf("%w: request %d names no repository", ErrNotEligible, want.Number)
+	}
+	return nil
+}
+
 func (p *httpProvider) OpenPullRequest(ctx context.Context, src gitops.Source, head, title, body string) (*PullRequest, error) {
 	resp, err := p.do(ctx, http.MethodPost, "/repos/org/infra/pulls",
 		map[string]string{"head": head, "base": src.Branch, "title": title, "body": body})
@@ -415,6 +482,12 @@ type stub struct {
 
 	failOpenPR    bool
 	refuseOpenPR  bool
+	refuseClose   bool
+	failClose     bool
+	closes        int
+	badClose      func(*PullRequest)
+	closeRace     func()
+	findRace      func()
 	failWrite     bool
 	failCreateRef bool
 	refExists     bool
@@ -468,6 +541,27 @@ func newStub(t *testing.T, manifest string) (*stub, *httpProvider) {
 
 // setContentAt rewrites what a commit holds, so a test can put something other
 // than the authorized change at the right address.
+// prByNumber finds a request by the number in a /pulls/{n} path. The caller
+// holds the lock.
+func (s *stub) prByNumber(path string) (string, PullRequest, bool) {
+	n, err := strconv.Atoi(path[strings.LastIndex(path, "/")+1:])
+	if err != nil {
+		return "", PullRequest{}, false
+	}
+	for head, p := range s.prs {
+		if p.Number == n {
+			return head, p, true
+		}
+	}
+	return "", PullRequest{}, false
+}
+
+func (s *stub) closeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closes
+}
+
 func (s *stub) setContentAt(sha, content string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -794,7 +888,53 @@ func (s *stub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusCreated)
 
+	case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/pulls/"):
+		if s.refuseClose {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		if s.failClose {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s.mu.Lock()
+		s.closes++
+		head, p, ok := s.prByNumber(r.URL.Path)
+		if ok {
+			p.Closed = true
+			s.prs[head] = p
+		}
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if s.badClose != nil {
+			s.badClose(&p)
+		}
+		json.NewEncoder(w).Encode(p)
+
+	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/"):
+		if s.closeRace != nil {
+			race := s.closeRace
+			s.closeRace = nil
+			race()
+		}
+		s.mu.Lock()
+		_, p, ok := s.prByNumber(r.URL.Path)
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		json.NewEncoder(w).Encode(p)
+
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls"):
+		if s.findRace != nil {
+			race := s.findRace
+			s.findRace = nil
+			race()
+		}
 		if s.findPRErr {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

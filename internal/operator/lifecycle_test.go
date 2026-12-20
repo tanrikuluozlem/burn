@@ -831,3 +831,34 @@ func TestARunWithoutRecordedOwnershipCannotExecute(t *testing.T) {
 		t.Error("an authorization was persisted")
 	}
 }
+
+// Withdrawing is operator-only and needs a credential; it reaches the Git
+// host and nothing else.
+func TestWithdrawWithoutACredentialRefuses(t *testing.T) {
+	b, _, id := savedRun(t, deployment("", "4210"), pdb())
+	b.provider = nil
+
+	_, err := b.Withdraw(context.Background(), id)
+	if !errors.Is(err, execute.ErrNotEligible) {
+		t.Fatalf("err = %v, want %v", err, execute.ErrNotEligible)
+	}
+	if !strings.Contains(err.Error(), "credential") {
+		t.Errorf("the refusal does not name the missing credential: %v", err)
+	}
+}
+
+// A run that never dispatched has no request to close, and the refusal comes
+// from the record rather than from the Git host.
+func TestWithdrawRefusesARunThatDispatchedNothing(t *testing.T) {
+	b, _, id := savedRun(t, deployment("", "4210"), pdb())
+	pr := &refusingProvider{}
+	b.provider = pr
+
+	_, err := b.Withdraw(context.Background(), id)
+	if !errors.Is(err, execute.ErrNotEligible) {
+		t.Fatalf("err = %v, want %v", err, execute.ErrNotEligible)
+	}
+	if len(pr.asked) != 0 {
+		t.Error("a run with nothing to withdraw still reached the provider")
+	}
+}

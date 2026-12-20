@@ -199,6 +199,10 @@ type repo struct {
 
 func (r repo) path() string { return "/repos/" + r.owner + "/" + r.name }
 
+// htmlURL is the repository this provider addressed, rebuilt from the parsed
+// owner and name rather than from any response.
+func (r repo) htmlURL() string { return "https://" + r.host + "/" + r.owner + "/" + r.name }
+
 // parseRepo turns a mapping's repository URL into an owner and a name. It runs
 // before every call and stands between an operator-controlled mapping and the
 // credential reaching another host, so it refuses rather than canonicalises: a
@@ -982,6 +986,128 @@ func knownFileStatus(status string) bool {
 		return true
 	}
 	return false
+}
+
+// ClosePullRequest re-reads the request and verifies its whole identity before
+// closing it. sent reports whether a close was attempted.
+//
+// GitHub has no conditional close: the read and the PATCH are two requests,
+// and the state can move between them. Checking the identity before the write
+// and again after narrows that window without closing it.
+func (p *Provider) ClosePullRequest(ctx context.Context, src gitops.Source,
+	want execute.PullRequestIdentity) (*execute.PullRequest, bool, error) {
+
+	r, err := p.parseRepo(src.RepoURL)
+	if err != nil {
+		return nil, false, err
+	}
+	switch {
+	case want.Number <= 0:
+		return nil, false, p.errorf("%w: a pull request number is required", execute.ErrNotEligible)
+	case want.URL == "" || want.Head == "" || want.HeadSHA == "":
+		return nil, false, p.errorf("%w: closing needs the request's url, head branch and head commit",
+			execute.ErrNotEligible)
+	}
+
+	before, err := p.pull(ctx, r, want.Number)
+	if err != nil {
+		return nil, false, err
+	}
+	got := asPullRequest(before, r)
+	if before.Merged {
+		return nil, false, p.errorf("%w: request %d is merged; a merged change is undone by a "+
+			"rollback, not by closing", execute.ErrNotEligible, want.Number)
+	}
+	// The whole identity is re-checked here, immediately before the write. An
+	// earlier reconciliation establishes eligibility; this establishes that the
+	// request about to be mutated is still the same one.
+	if err := p.sameAt(got, want, r, src.Branch); err != nil {
+		return nil, false, err
+	}
+	switch before.State {
+	case "closed":
+		return got, false, nil // nothing to send
+	case "open":
+	default:
+		// GitHub documents state as open or closed. Anything else, an empty
+		// value included, is a request this code cannot reason about, and a
+		// mutation is not issued on an unrecognised state.
+		return nil, false, p.errorf("%w: request %d reports state %q, which is neither open nor closed",
+			execute.ErrAmbiguousOutcome, want.Number, sanitize(before.State))
+	}
+
+	var out pullResponse
+	if _, err := p.call(ctx, http.MethodPatch, r.path()+"/pulls/"+strconv.Itoa(want.Number),
+		map[string]string{"state": "closed"}, &out); err != nil {
+		return nil, true, err
+	}
+	after := asPullRequest(out, r)
+	switch {
+	case out.Merged:
+		return nil, true, p.errorf("%w: request %d reports merged after a close was requested",
+			execute.ErrAmbiguousOutcome, want.Number)
+	case out.State != "closed":
+		return nil, true, p.errorf("%w: request %d is %q after a close was requested",
+			execute.ErrAmbiguousOutcome, want.Number, out.State)
+	}
+	if err := p.sameAt(after, want, r, src.Branch); err != nil {
+		return nil, true, fmt.Errorf("%w: %v", execute.ErrAmbiguousOutcome, err)
+	}
+	return after, true, nil
+}
+
+// sameAt refuses a request that is not the one the caller named.
+func (p *Provider) sameAt(got *execute.PullRequest, want execute.PullRequestIdentity,
+	r repo, base string) error {
+
+	switch {
+	case got.Number != want.Number:
+		return p.errorf("%w: read request %d and got %d", execute.ErrAmbiguousOutcome,
+			want.Number, got.Number)
+	case got.URL == "" || got.URL != want.URL:
+		return p.errorf("%w: request %d is at %q, not %q", execute.ErrNotEligible,
+			want.Number, sanitize(got.URL), sanitize(want.URL))
+	case got.Head == "" || got.Head != want.Head:
+		return p.errorf("%w: request %d is from %q, not %q", execute.ErrNotEligible,
+			want.Number, sanitize(got.Head), sanitize(want.Head))
+	case got.HeadSHA == "" || got.HeadSHA != want.HeadSHA:
+		return p.errorf("%w: request %d is at %s, not the authorized %s", execute.ErrNotEligible,
+			want.Number, sanitize(got.HeadSHA), want.HeadSHA)
+	case got.Base == "" || got.Base != base:
+		return p.errorf("%w: request %d targets %q, not %q", execute.ErrNotEligible,
+			want.Number, sanitize(got.Base), base)
+	case got.RepoURL == "":
+		return p.errorf("%w: request %d names no repository", execute.ErrNotEligible, want.Number)
+	// Compared against the repository this call was addressed to, rebuilt from
+	// the parsed owner and name, so the two sides are canonical alike.
+	case got.RepoURL != r.htmlURL():
+		return p.errorf("%w: request %d is in %q, not %q", execute.ErrNotEligible,
+			want.Number, sanitize(got.RepoURL), r.htmlURL())
+	}
+	return nil
+}
+
+// asPullRequest reads the wire shape. The repository is base.repo, where the
+// change lands: head.repo names the originating fork and is absent once that
+// fork is deleted. When the response omits it the addressed repository stands
+// in, which is this provider's context rather than a response assertion.
+func asPullRequest(out pullResponse, r repo) *execute.PullRequest {
+	pr := &execute.PullRequest{
+		Number:  out.Number,
+		URL:     out.HTMLURL,
+		Head:    out.Head.Ref,
+		Base:    out.Base.Ref,
+		HeadSHA: out.Head.SHA,
+		Merged:  out.Merged,
+		Closed:  out.State == "closed",
+	}
+	switch {
+	case out.Base.Repo != nil && out.Base.Repo.HTMLURL != "":
+		pr.RepoURL = out.Base.Repo.HTMLURL
+	default:
+		pr.RepoURL = r.htmlURL()
+	}
+	return pr
 }
 
 // pull reads one request whole: the list entries carry neither merged nor

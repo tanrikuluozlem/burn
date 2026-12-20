@@ -176,6 +176,9 @@ func (p *refusingProvider) CreateBranch(_ context.Context, s gitops.Source, _, _
 func (p *refusingProvider) WriteFile(_ context.Context, s gitops.Source, _, _ string, _ []byte, _, _ string) (string, error) {
 	return "", p.record(s)
 }
+func (p *refusingProvider) ClosePullRequest(_ context.Context, s gitops.Source, _ execute.PullRequestIdentity) (*execute.PullRequest, bool, error) {
+	return nil, false, p.record(s)
+}
 func (p *refusingProvider) OpenPullRequest(_ context.Context, s gitops.Source, _, _, _ string) (*execute.PullRequest, error) {
 	return nil, p.record(s)
 }

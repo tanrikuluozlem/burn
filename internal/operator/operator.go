@@ -180,6 +180,16 @@ func (b *Boundary) ReconcileRollback(ctx context.Context, runID string) (*execut
 	return execute.ReconcileRollback(ctx, pr, b.store, runID, b.clock())
 }
 
+// Withdraw closes the run's unmerged pull request and ends the run. The
+// destination, request and claim all come from the persisted record.
+func (b *Boundary) Withdraw(ctx context.Context, runID string) (*state.OperationRecord, error) {
+	pr, err := b.remote()
+	if err != nil {
+		return nil, err
+	}
+	return execute.Withdraw(ctx, pr, b.store, runID, b.clock())
+}
+
 // Verify observes the workload and answers whether this run's authorized
 // change is present. The question comes from the persisted record, so a caller
 // cannot ask about a different object, container or values.

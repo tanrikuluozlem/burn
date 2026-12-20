@@ -145,6 +145,20 @@ type Provider interface {
 		baseBlobSHA, expectedHead string) (string, error)
 	// OpenPullRequest proposes head into the source branch. It never merges.
 	OpenPullRequest(ctx context.Context, src gitops.Source, head, title, body string) (*PullRequest, error)
+	// ClosePullRequest verifies the request's identity before closing it, and
+	// refuses unless it is open and unmerged. It is the only mutation a
+	// withdrawal makes: never a merge, a branch deletion or a base change.
+	// sent reports whether a close was attempted.
+	ClosePullRequest(ctx context.Context, src gitops.Source, want PullRequestIdentity) (pr *PullRequest, sent bool, err error)
+}
+
+// PullRequestIdentity identifies the authorized request. Its base branch and
+// repository come with the gitops.Source the call is addressed to.
+type PullRequestIdentity struct {
+	Number  int
+	URL     string
+	Head    string
+	HeadSHA string
 }
 
 type Operation struct {

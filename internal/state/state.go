@@ -388,6 +388,13 @@ const (
 	// intent is on disk. A remote mutation may be in flight.
 	OperationClaimed    = "claimed"
 	OperationDispatched = "dispatched"
+	// OperationWithdrawing is persisted before the close is sent, so a second
+	// process cannot send one too. A record left here leaves the outcome
+	// unknown until reconciliation establishes it.
+	OperationWithdrawing = "withdrawing"
+	// OperationWithdrawn means the request is closed unmerged and will not be
+	// delivered. The authorization and request identity stay on the record.
+	OperationWithdrawn = "withdrawn"
 )
 
 // Rollback statuses, separate because a rollback has its own authorization,
@@ -657,9 +664,12 @@ const (
 	StepBranch      = "branch"
 	StepCommit      = "commit"
 	StepPullRequest = "pull_request"
+	// StepClosed records that Burn issued the close, which is the only evidence
+	// of who acted: a request closed by somebody else looks the same.
+	StepClosed = "closed"
 )
 
-func stepOrder() []string { return []string{StepBranch, StepCommit, StepPullRequest} }
+func stepOrder() []string { return []string{StepBranch, StepCommit, StepPullRequest, StepClosed} }
 
 // Observation is what a read-only reconciliation established, kept apart from
 // the owner's progress so the two stay distinguishable.
@@ -918,7 +928,7 @@ func (e SettlementEvidence) validate() error {
 // operationStatusOrder and rollbackStatusOrder fix the order statuses happen
 // in. A status moves forward or stays; it never goes back.
 func operationStatusOrder() []string {
-	return []string{OperationClaimed, OperationDispatched}
+	return []string{OperationClaimed, OperationDispatched, OperationWithdrawing, OperationWithdrawn}
 }
 
 func rollbackStatusOrder() []string {
@@ -1039,6 +1049,12 @@ func (p *Progress) validateProgress(order []string, what string) error {
 	}
 	if (p.PRURL != "" || p.PRNumber != 0) && !p.Did(StepPullRequest) {
 		return fmt.Errorf("%s records a pull request without recording the pull request step", what)
+	}
+	// The step implies the status; the status does not imply the step, because
+	// a request someone else closed is withdrawn without Burn having acted.
+	if p.Did(StepClosed) && p.Status != OperationWithdrawn {
+		return fmt.Errorf("%s records that Burn closed the request but its status is %q",
+			what, p.Status)
 	}
 	if p.Observed != nil {
 		if err := p.Observed.validate(); err != nil {

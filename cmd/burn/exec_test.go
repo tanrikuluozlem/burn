@@ -398,9 +398,8 @@ func TestExecConfigFileAcceptsOnlyWhitespaceAfterTheDocument(t *testing.T) {
 	}
 }
 
-// The mapping file goes through the same reader, so it is refused alike. It
-// is decoded into the type the flag decodes into, or the refusal could come
-// from the shape of a stand-in rather than from the trailing bracket.
+// Decoded into the type the flag uses, so the refusal comes from the trailing
+// bracket rather than from a stand-in's shape.
 func TestExecMappingFileRejectsTrailingContentToo(t *testing.T) {
 	dir := t.TempDir()
 	write := func(t *testing.T, body string) string {
@@ -430,5 +429,12 @@ func TestExecMappingFileRejectsTrailingContentToo(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "trailing content") {
 		t.Errorf("refused for the wrong reason: %v", err)
+	}
+}
+
+// Withdrawal is part of the operator lifecycle and must be reachable.
+func TestExecWithdrawIsRegistered(t *testing.T) {
+	if !execSubcommand(t, "withdraw") {
+		t.Error("exec withdraw is not registered")
 	}
 }

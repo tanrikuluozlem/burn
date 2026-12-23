@@ -34,4 +34,6 @@ type Report struct {
 	GeneratedAt           time.Time        `json:"generated_at"`
 	ModelUsed             string           `json:"model_used"`
 	TokensUsed            int              `json:"tokens_used"`
+	// SpotSavingsPartial counts only workloads whose cost was established.
+	SpotSavingsPartial bool `json:"spot_savings_partial,omitempty"`
 }

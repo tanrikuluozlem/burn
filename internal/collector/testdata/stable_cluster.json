@@ -50,6 +50,7 @@
 		{
 			"Annotations": null,
 			"Containers": null,
+			"CostEstimated": false,
 			"HasGPU": false,
 			"HasLocalStorage": false,
 			"Kind": "Deployment",
@@ -71,6 +72,7 @@
 		{
 			"Annotations": null,
 			"Containers": null,
+			"CostEstimated": false,
 			"HasGPU": false,
 			"HasLocalStorage": false,
 			"Kind": "StatefulSet",
@@ -92,6 +94,7 @@
 		{
 			"Annotations": null,
 			"Containers": null,
+			"CostEstimated": false,
 			"HasGPU": false,
 			"HasLocalStorage": false,
 			"Kind": "DaemonSet",
@@ -110,5 +113,14 @@
 			"Generation": 0,
 			"UID": ""
 		}
-	]
+	],
+	"Discovery": {
+		"Services": "complete",
+		"Ingresses": "complete",
+		"PDBs": "complete",
+		"PVCs": "complete",
+		"PVs": "complete",
+		"ReplicaSets": "complete",
+		"Namespace": ""
+	}
 }

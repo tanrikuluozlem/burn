@@ -90,6 +90,9 @@ type WorkloadInfo struct {
 	PDBUsesMaxUnavailable bool
 	PriorityClass         string
 	MonthlyCost           float64
+	// CostEstimated means MonthlyCost is a namespace-residual share, or a sum
+	// taken while owner resolution was incomplete and the pod set may be short.
+	CostEstimated bool
 
 	// Execution metadata: the controller as it is written down, which a later
 	// change would be written against. Every value is text an author chose.
@@ -117,6 +120,52 @@ type ContainerSpec struct {
 	MemoryRequestSet bool
 }
 
+// Completeness says how much of a listing was read. Short of ReadComplete, an
+// absent resource was not observed rather than shown not to exist.
+type Completeness string
+
+const (
+	ReadComplete Completeness = "complete"
+	ReadPartial  Completeness = "partial"
+	ReadFailed   Completeness = "failed"
+)
+
+// Established reports whether absence from the listing is evidence of absence.
+func (c Completeness) Established() bool { return c == ReadComplete }
+
+// Discovery records how completely the supporting listings were read. Nodes
+// and pods are absent: a failure in either fails the whole collection.
+type Discovery struct {
+	Services  Completeness
+	Ingresses Completeness
+	PDBs      Completeness
+	PVCs      Completeness
+	PVs       Completeness
+
+	// ReplicaSets resolves Deployment ownership. StatefulSets and DaemonSets
+	// name their controller on the pod, so only Deployments depend on it.
+	ReplicaSets Completeness
+
+	// Namespace is the scope the listings covered; empty means cluster-wide.
+	Namespace string
+}
+
+// LoadBalancersEstablished reports whether every load balancer was seen.
+// Service and Ingress backed ones come from different listings, so both count.
+func (d Discovery) LoadBalancersEstablished() bool {
+	return d.clusterWide() && d.Services.Established() && d.Ingresses.Established()
+}
+
+// clusterWide reports whether the read covered the whole cluster. A namespaced
+// read cannot show a billed resource has no owner: the owner may be elsewhere.
+func (d Discovery) clusterWide() bool { return d.Namespace == "" }
+
+// DisksEstablished reports whether every disk was seen. Claims come from the
+// PVC listing and the volume id they match on from the PV listing.
+func (d Discovery) DisksEstablished() bool {
+	return d.clusterWide() && d.PVCs.Established() && d.PVs.Established()
+}
+
 type ClusterInfo struct {
 	Nodes         []NodeInfo
 	TotalNodes    int
@@ -124,4 +173,6 @@ type ClusterInfo struct {
 	PVCs          []PVCInfo
 	LoadBalancers []LBServiceInfo
 	Workloads     []WorkloadInfo
+
+	Discovery Discovery
 }

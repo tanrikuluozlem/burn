@@ -468,7 +468,7 @@ func TestReconcileAzureEndToEnd(t *testing.T) {
 	for _, n := range nodes {
 		nodeNames = append(nodeNames, n.Name)
 	}
-	matchedDisks, orphanedDisks := MatchDisksToPVCs(pvcs, pvEstimates, diskCosts, nodeNames, periodDays)
+	matchedDisks, orphanedDisks, _ := MatchDisksToPVCs(pvcs, pvEstimates, diskCosts, nodeNames, periodDays, fullyRead())
 	if len(matchedDisks) != 1 || matchedDisks[0].PVCName != "data-pvc" {
 		t.Errorf("disk matching failed: matched=%d", len(matchedDisks))
 	}
@@ -481,7 +481,7 @@ func TestReconcileAzureEndToEnd(t *testing.T) {
 		{ResourceID: "kubernetes", EffectiveCost: 0.84, InstanceType: "microsoft.network/loadbalancers", Category: CategoryNetwork},
 	}
 	lbCosts := AggregateCURByResource(lbItems)
-	matchedLBs, orphanedLBs := MatchLBsToServices(lbs, lbEstimates, lbCosts, periodDays)
+	matchedLBs, orphanedLBs := MatchLBsToServices(lbs, lbEstimates, lbCosts, periodDays, fullyRead())
 	if len(matchedLBs) != 1 {
 		t.Errorf("expected 1 matched LB, got %d", len(matchedLBs))
 	}

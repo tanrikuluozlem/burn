@@ -227,13 +227,17 @@ func buildNodeReconciliation(node collector.NodeInfo, resourceID string, agg *Ag
 
 // MatchDisksToPVCs matches billing disk costs to K8s PVCs by cloud volume ID.
 // OS disks are identified and returned separately from orphaned data disks.
+// MatchDisksToPVCs reconciles billed disks against the cluster's claims. A
+// billed disk with no claim is an orphan only when discovery saw every claim
+// and volume; otherwise it is returned as unverified.
 func MatchDisksToPVCs(
 	pvcs []collector.PVCInfo,
 	pvEstimates map[string]float64, // key: "namespace/name"
 	billingDisks map[string]*AggregatedCost,
 	nodeNames []string,
 	periodDays float64,
-) (matched []DiskReconciliation, orphaned []DiskReconciliation) {
+	discovery collector.Discovery,
+) (matched, orphaned, unverified []DiskReconciliation) {
 	// Build PVC lookup by cloud disk ID
 	type pvcEntry struct {
 		info     collector.PVCInfo
@@ -296,6 +300,14 @@ func MatchDisksToPVCs(
 			continue
 		}
 
+		if !discovery.DisksEstablished() {
+			unverified = append(unverified, DiskReconciliation{
+				DiskName:    diskID,
+				ActualCost:  monthly,
+				MatchMethod: "unverified",
+			})
+			continue
+		}
 		orphaned = append(orphaned, DiskReconciliation{
 			DiskName:    diskID,
 			ActualCost:  monthly,
@@ -303,7 +315,22 @@ func MatchDisksToPVCs(
 			MatchMethod: "unmatched",
 		})
 	}
-	return matched, orphaned
+	return matched, orphaned, unverified
+}
+
+// diskTotals sums disk expenditure, counting every disk exactly once.
+// Orphaned and unverified disks have no estimate, so they count in actual only.
+func diskTotals(matched, orphaned, unverified []DiskReconciliation) (estimated, actual float64) {
+	for _, d := range matched {
+		estimated += d.EstimatedCost
+		actual += d.ActualCost
+	}
+	for _, group := range [][]DiskReconciliation{orphaned, unverified} {
+		for _, d := range group {
+			actual += d.ActualCost
+		}
+	}
+	return estimated, actual
 }
 
 // isOSDisk checks if a billing disk name belongs to a node.
@@ -322,12 +349,15 @@ func isOSDisk(diskID string, nodeNames []string) bool {
 	return false
 }
 
+// MatchLBsToServices reconciles billed load balancers against the cluster's.
+// An unmatched one is an orphan only when discovery saw them all.
 func MatchLBsToServices(
 	services []collector.LBServiceInfo,
 	lbEstimates map[string]float64, // key: "namespace/name"
 	billingLBs map[string]*AggregatedCost,
 	periodDays float64,
-) (matched []LBReconciliation, orphaned []LBReconciliation) {
+	discovery collector.Discovery,
+) (matched []LBReconciliation, unmatched []LBReconciliation) {
 	// Build service lookup by hostname
 	type svcEntry struct {
 		info     collector.LBServiceInfo
@@ -411,15 +441,19 @@ func MatchLBsToServices(
 				MatchMethod:      method,
 			})
 		} else {
-			orphaned = append(orphaned, LBReconciliation{
+			rec := LBReconciliation{
 				LBName:      lbID,
 				ActualCost:  monthly,
 				IsOrphaned:  true,
 				MatchMethod: "unmatched",
-			})
+			}
+			if !discovery.LoadBalancersEstablished() {
+				rec.IsOrphaned, rec.MatchMethod = false, "unverified"
+			}
+			unmatched = append(unmatched, rec)
 		}
 	}
-	return matched, orphaned
+	return matched, unmatched
 }
 
 func extractLBNameFromARN(arn string) string {

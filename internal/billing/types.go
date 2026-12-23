@@ -186,4 +186,8 @@ type ReconciliationReport struct {
 	CoverageGaps  []CoverageGap           `json:"coverage_gaps,omitempty"`
 	InfraCost     *InfrastructureSummary   `json:"infra_cost,omitempty"`
 	Warnings      []string                `json:"warnings,omitempty"`
+
+	// UnverifiedDisks are billed volumes Burn could not account for: the claim
+	// or volume listing did not complete. Their cost counts once, like any disk's.
+	UnverifiedDisks []DiskReconciliation `json:"unverified_disks,omitempty"`
 }

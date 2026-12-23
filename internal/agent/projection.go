@@ -22,10 +22,11 @@ var modelFacingFields = map[string][]string{
 	},
 
 	toolSpot: {
-		"potential_savings_monthly",
+		"potential_savings_monthly", "spot_savings_partial",
 		"workloads.*.name", "workloads.*.namespace", "workloads.*.kind",
 		"workloads.*.replicas", "workloads.*.status", "workloads.*.reason",
-		"workloads.*.monthly_cost", "workloads.*.discount",
+		"workloads.*.monthly_cost", "workloads.*.cost_estimated",
+		"workloads.*.discount",
 		"workloads.*.interruption_rate", "workloads.*.pricing_source",
 	},
 
@@ -89,6 +90,9 @@ var modelFacingFields = map[string][]string{
 		"orphaned_disks.*.estimated_cost", "orphaned_disks.*.actual_cost",
 		"orphaned_disks.*.difference", "orphaned_disks.*.diff_percent",
 		"orphaned_disks.*.is_orphaned", "orphaned_disks.*.match_method",
+
+		// Spend stays visible; is_orphaned is absent because none was reached.
+		"unverified_disks.*.actual_cost", "unverified_disks.*.match_method",
 
 		"load_balancers.*.service_name", "load_balancers.*.service_namespace",
 		"load_balancers.*.estimated_cost", "load_balancers.*.actual_cost",

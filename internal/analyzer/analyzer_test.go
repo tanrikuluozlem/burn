@@ -879,7 +879,7 @@ func TestAssignWorkloadCosts_SpotSavingsRegression(t *testing.T) {
 	}
 	assignWorkloadCosts(workloads, pods, namespaces)
 
-	results := CheckSpotReadiness(workloads)
+	results := CheckSpotReadiness(workloads, collector.ReadComplete)
 	// Only "tiny" is spot-ready (2 replicas), "big" is not (1 replica)
 	for i := range results {
 		if results[i].Status == "spot-ready" {

@@ -417,7 +417,7 @@ func TestMatchDisksToPVCs(t *testing.T) {
 		"vol-orphan1": {ResourceID: "vol-orphan1", TotalCost: 0.50},
 	}
 
-	matched, orphaned := MatchDisksToPVCs(pvcs, pvEstimates, billingDisks, nil, 7)
+	matched, orphaned, _ := MatchDisksToPVCs(pvcs, pvEstimates, billingDisks, nil, 7, fullyRead())
 
 	if len(matched) != 2 {
 		t.Fatalf("expected 2 matched disks, got %d", len(matched))
@@ -439,7 +439,7 @@ func TestMatchDisksToPVCsOSDisk(t *testing.T) {
 	}
 	nodeNames := []string{"aks-nodepool1-vmss000000"}
 
-	matched, orphaned := MatchDisksToPVCs(nil, nil, billingDisks, nodeNames, 7)
+	matched, orphaned, _ := MatchDisksToPVCs(nil, nil, billingDisks, nodeNames, 7, fullyRead())
 
 	if len(orphaned) != 0 {
 		t.Errorf("OS disk should not be orphaned, got %d orphaned", len(orphaned))
@@ -461,7 +461,7 @@ func TestMatchLBsToServices(t *testing.T) {
 		"my-elb.us-east-1.elb.amazonaws.com": {ResourceID: "my-elb.us-east-1.elb.amazonaws.com", TotalCost: 4.20},
 	}
 
-	matched, orphaned := MatchLBsToServices(services, lbEstimates, billingLBs, 7)
+	matched, orphaned := MatchLBsToServices(services, lbEstimates, billingLBs, 7, fullyRead())
 
 	if len(matched) != 1 {
 		t.Fatalf("expected 1 matched LB, got %d", len(matched))
@@ -479,7 +479,7 @@ func TestMatchLBsToServicesOrphaned(t *testing.T) {
 		"unknown-lb": {ResourceID: "unknown-lb", TotalCost: 1.00},
 	}
 
-	_, orphaned := MatchLBsToServices(nil, nil, billingLBs, 7)
+	_, orphaned := MatchLBsToServices(nil, nil, billingLBs, 7, fullyRead())
 
 	if len(orphaned) != 1 {
 		t.Fatalf("expected 1 orphaned LB, got %d", len(orphaned))
@@ -847,7 +847,7 @@ func TestAKSSharedLBMultipleServices(t *testing.T) {
 		"kubernetes": {ResourceID: "kubernetes", TotalCost: 5.25},
 	}
 
-	matched, orphaned := MatchLBsToServices(services, lbEstimates, billingLBs, 7)
+	matched, orphaned := MatchLBsToServices(services, lbEstimates, billingLBs, 7, fullyRead())
 
 	if len(matched) != 5 {
 		t.Fatalf("expected 5 matched (one per service), got %d", len(matched))
@@ -925,5 +925,16 @@ func TestReconcileMetadata(t *testing.T) {
 	}
 	if r.DiscountNote != reconcileDiscountNote {
 		t.Error("DiscountNote does not match canonical constant")
+	}
+}
+
+// fullyRead is the completed cluster read every pre-existing case assumes.
+func fullyRead() collector.Discovery {
+	return collector.Discovery{
+		Services:  collector.ReadComplete,
+		Ingresses: collector.ReadComplete,
+		PDBs:      collector.ReadComplete,
+		PVCs:      collector.ReadComplete,
+		PVs:       collector.ReadComplete,
 	}
 }

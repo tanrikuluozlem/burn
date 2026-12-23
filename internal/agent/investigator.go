@@ -176,10 +176,17 @@ func (t *Tools) SpotReadiness(ctx context.Context, in SpotInput) ([]plan.Evidenc
 		return nil, err
 	}
 
+	return spotEvidence(report)
+}
+
+// spotEvidence records the spot view. Without the qualifier the model reads an
+// excluded total as a complete one.
+func spotEvidence(report *analyzer.CostReport) ([]plan.Evidence, error) {
 	e, err := newEvidence(toolSpot, struct {
 		Workloads []analyzer.SpotReadiness `json:"workloads"`
 		Savings   float64                  `json:"potential_savings_monthly"`
-	}{report.SpotReadiness, report.SpotSavings})
+		Partial   bool                     `json:"spot_savings_partial,omitempty"`
+	}{report.SpotReadiness, report.SpotSavings, report.SpotSavingsPartial})
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +238,7 @@ func (t *Tools) Reconcile(ctx context.Context, in ReconcileInput) ([]plan.Eviden
 		}
 		estimated, pvEstimates, lbEstimates := billing.BuildEstimateMaps(report)
 		result, err = billing.ReconcileAzure(ctx, client, info.Nodes, estimated, report.Namespaces,
-			info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, float64(days))
+			info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, float64(days))
 		if err != nil {
 			return nil, fmt.Errorf("azure reconcile: %w", err)
 		}

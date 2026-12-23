@@ -47,19 +47,29 @@ func CalculateSavings(report *analyzer.CostReport, cfg SavingsConfig) *Potential
 }
 
 func calculateSpotSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	// SpotSavings already excludes costs the analyzer could not establish;
+	// nothing here recomputes it from the workloads.
 	if report.SpotSavings <= 0 {
+		reason := "No spot-ready workloads with pricing data"
+		if report.SpotSavingsPartial {
+			reason = "Spot-ready workloads found, but none with an established cost"
+		}
 		return &SavingsOpportunity{
 			Type:       "spot_conversion",
 			Applicable: false,
-			Reason:     "No spot-ready workloads with pricing data",
+			Reason:     reason,
 		}
 	}
 
+	reason := "Move spot-ready workloads to Spot instances"
+	if report.SpotSavingsPartial {
+		reason += " (partial: workloads with unestablished cost are not counted)"
+	}
 	return &SavingsOpportunity{
 		Type:           "spot_conversion",
 		MonthlySavings: report.SpotSavings,
 		Applicable:     true,
-		Reason:         "Move spot-ready workloads to Spot instances",
+		Reason:         reason,
 	}
 }
 

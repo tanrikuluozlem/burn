@@ -78,6 +78,14 @@ const reconcileNote = "total_estimated_cost and total_actual_cost are the author
 	"management_fee is derived from cloud provider managed-service billing line items. " +
 	"Do not infer fee type, service identity, fixed/variable nature, or avoidability from the amount alone."
 
+const estimatedCostNote = "A workload with cost_estimated true has no established cost: either its pods could not be attributed to it and the figure is its replica share of the namespace residual, or owner resolution was incomplete and its pod set may be short. " +
+	"Namespace and cluster totals are unaffected. Do not quote it as this workload's measured cost or derive a per-workload saving from it. " +
+	"When spot_savings_partial is true, potential_savings_monthly counts only workloads whose cost was established and understates the opportunity; it is not a complete figure."
+
+const unverifiedDiskNote = "Entries in unverified_disks are billed volumes Burn could not account for because the cluster's claim or volume listing did not complete. " +
+	"They are not classified as orphaned, attached, or recoverable savings. Their cost is included in the reconciliation totals. " +
+	"Do not treat them as deletion candidates."
+
 const unmatchedDiskNote = "Entries in orphaned_disks are billing volumes with no matching current Kubernetes PVC or known cluster disk in Burn's reconciliation. " +
 	"This does not prove the volume is unattached at the cloud provider level or safe to delete. " +
 	"Verify actual attachment state and contents before taking action."
@@ -328,7 +336,7 @@ func (s *Server) handleReconcile(ctx context.Context, _ *mcp.CallToolRequest, in
 		if err != nil {
 			return nil, nil, fmt.Errorf("azure client: %w", err)
 		}
-		result, err = billing.ReconcileAzure(ctx, client, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, float64(days))
+		result, err = billing.ReconcileAzure(ctx, client, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, float64(days))
 		if err != nil {
 			return nil, nil, fmt.Errorf("azure reconcile: %w", err)
 		}
@@ -366,10 +374,14 @@ func (s *Server) handleReconcile(ctx context.Context, _ *mcp.CallToolRequest, in
 		*billing.ReconciliationReport
 		ReconcileNote    string `json:"reconcile_note"`
 		OrphanedDiskNote string `json:"orphaned_disk_note"`
+		UnverifiedNote   string `json:"unverified_disk_note,omitempty"`
 	}{
 		ReconciliationReport: result,
 		ReconcileNote:        reconcileNote,
 		OrphanedDiskNote:     unmatchedDiskNote,
+	}
+	if len(result.UnverifiedDisks) > 0 {
+		envelope.UnverifiedNote = unverifiedDiskNote
 	}
 
 	data, err := json.Marshal(envelope)
@@ -391,6 +403,8 @@ func spotResult(report *analyzer.CostReport) (*mcp.CallToolResult, any, error) {
 		} else {
 			notReady = append(notReady, w)
 			switch {
+			case w.Status == "undetermined":
+				blockers["undetermined"]++
 			case strings.Contains(w.Reason, "DaemonSet"):
 				blockers["daemonset"]++
 			case strings.Contains(w.Reason, "StatefulSet"):
@@ -412,21 +426,30 @@ func spotResult(report *analyzer.CostReport) (*mcp.CallToolResult, any, error) {
 	}
 
 	result := struct {
-		ReadyCount    int                      `json:"ready_count"`
-		NotReadyCount int                      `json:"not_ready_count"`
-		Total         int                      `json:"total"`
-		Savings       float64                  `json:"potential_savings_monthly"`
-		Blockers      map[string]int           `json:"blockers"`
-		Ready         []analyzer.SpotReadiness `json:"ready"`
-		NotReady      []analyzer.SpotReadiness `json:"not_ready"`
+		ReadyCount     int                      `json:"ready_count"`
+		NotReadyCount  int                      `json:"not_ready_count"`
+		Total          int                      `json:"total"`
+		Savings        float64                  `json:"potential_savings_monthly"`
+		Blockers       map[string]int           `json:"blockers"`
+		Ready          []analyzer.SpotReadiness `json:"ready"`
+		NotReady       []analyzer.SpotReadiness `json:"not_ready"`
+		SavingsPartial bool                     `json:"spot_savings_partial,omitempty"`
+		EstimatedNote  string                   `json:"estimated_cost_note,omitempty"`
 	}{
-		ReadyCount:    len(ready),
-		NotReadyCount: len(notReady),
-		Total:         len(report.SpotReadiness),
-		Savings:       report.SpotSavings,
-		Blockers:      blockers,
-		Ready:         ready,
-		NotReady:      notReady,
+		ReadyCount:     len(ready),
+		NotReadyCount:  len(notReady),
+		Total:          len(report.SpotReadiness),
+		Savings:        report.SpotSavings,
+		Blockers:       blockers,
+		Ready:          ready,
+		NotReady:       notReady,
+		SavingsPartial: report.SpotSavingsPartial,
+	}
+	for _, w := range report.SpotReadiness {
+		if w.CostEstimated {
+			result.EstimatedNote = estimatedCostNote
+			break
+		}
 	}
 
 	data, err := json.Marshal(result)

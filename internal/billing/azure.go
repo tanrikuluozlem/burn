@@ -217,7 +217,7 @@ func parseAzureCostResult(result armcostmanagement.QueryClientUsageResponse) []C
 }
 
 
-func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collector.NodeInfo, estimatedCosts map[string]float64, namespaces []analyzer.NamespaceCost, pvcs []collector.PVCInfo, pvEstimates map[string]float64, lbs []collector.LBServiceInfo, lbEstimates map[string]float64, start, end time.Time, periodDays float64) (*ReconciliationReport, error) {
+func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collector.NodeInfo, estimatedCosts map[string]float64, namespaces []analyzer.NamespaceCost, pvcs []collector.PVCInfo, pvEstimates map[string]float64, lbs []collector.LBServiceInfo, lbEstimates map[string]float64, discovery collector.Discovery, start, end time.Time, periodDays float64) (*ReconciliationReport, error) {
 	allItems, err := client.QueryCosts(ctx, start, end)
 	if err != nil {
 		return nil, err
@@ -248,7 +248,8 @@ func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collec
 		nodeNames = append(nodeNames, n.Name)
 	}
 	diskCosts := AggregateCURByResource(diskItems)
-	matchedDisks, orphanedDisks := MatchDisksToPVCs(pvcs, pvEstimates, diskCosts, nodeNames, periodDays)
+	matchedDisks, orphanedDisks, unverifiedDisks := MatchDisksToPVCs(pvcs, pvEstimates, diskCosts, nodeNames,
+		periodDays, discovery)
 
 	// Match network billing (LB + public IP)
 	var lbItems, ipItems []CURLineItem
@@ -263,7 +264,7 @@ func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collec
 	// Azure uses a shared LB ("kubernetes") for all LoadBalancer services.
 	// Match by name first; if only one LB exists in both billing and K8s, pair them.
 	lbCosts := AggregateCURByResource(lbItems)
-	matchedLBs, orphanedLBs := MatchLBsToServices(lbs, lbEstimates, lbCosts, periodDays)
+	matchedLBs, unmatchedLBs := MatchLBsToServices(lbs, lbEstimates, lbCosts, periodDays, discovery)
 
 	// Public IPs
 	var publicIPs []PublicIPReconciliation
@@ -320,18 +321,12 @@ func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collec
 
 	coverageGaps := DetectCoverageGaps(matched)
 
-	// Merge orphaned LBs into matchedLBs for report (all go in LoadBalancers)
-	allLBs := append(matchedLBs, orphanedLBs...)
+	// Merge unmatched LBs into matchedLBs for report (all go in LoadBalancers)
+	allLBs := append(matchedLBs, unmatchedLBs...)
 
 	// Infrastructure summary
 	var diskEstTotal, diskActTotal, lbEstTotal, lbActTotal, ipActTotal float64
-	for _, d := range matchedDisks {
-		diskEstTotal += d.EstimatedCost
-		diskActTotal += d.ActualCost
-	}
-	for _, d := range orphanedDisks {
-		diskActTotal += d.ActualCost
-	}
+	diskEstTotal, diskActTotal = diskTotals(matchedDisks, orphanedDisks, unverifiedDisks)
 	for _, l := range allLBs {
 		lbEstTotal += l.EstimatedCost
 		lbActTotal += l.ActualCost
@@ -395,6 +390,7 @@ func ReconcileAzure(ctx context.Context, client *AzureCostClient, nodes []collec
 		UnmatchedNodes:     unmatchedNodes,
 		Disks:              matchedDisks,
 		OrphanedDisks:      orphanedDisks,
+		UnverifiedDisks:    unverifiedDisks,
 		LoadBalancers:      allLBs,
 		PublicIPs:          publicIPs,
 		CoverageGaps:       coverageGaps,

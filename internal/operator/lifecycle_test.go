@@ -215,6 +215,23 @@ func TestApproveFailsClosedWhenAutoscalersCannotBeRead(t *testing.T) {
 	}
 }
 
+// RequirePDB gates on this read, so it must answer or refuse. The collector
+// reads budgets too, best effort; this is the one approval depends on.
+func TestApproveFailsClosedWhenBudgetsCannotBeRead(t *testing.T) {
+	b, client, id := savedRun(t, deployment("", "4210"), pdb())
+	client.PrependReactor("list", "poddisruptionbudgets",
+		func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, fmt.Errorf("forbidden: no access to policy/v1")
+		})
+	_, err := approve(t, b, id, time.Hour)
+	if err == nil {
+		t.Fatal("approved without establishing disruption budget state")
+	}
+	if !strings.Contains(err.Error(), "disruption budget") {
+		t.Errorf("error does not name the unanswered question: %v", err)
+	}
+}
+
 func TestApproveRefusesWhenPolicyRefuses(t *testing.T) {
 	// No PodDisruptionBudget, and the policy requires one.
 	b, _, id := savedRun(t, deployment("", "4210"))

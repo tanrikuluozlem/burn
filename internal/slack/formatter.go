@@ -129,10 +129,10 @@ func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *
 			}
 			spotText += fmt.Sprintf(" — save $%.2f/mo (%.0f%% discount, %s)", report.SpotSavings, discount*100, sourceLabel)
 			if report.SpotSavingsPartial {
-				spotText += " _(partial: workloads with unestablished cost are not counted)_"
+				spotText += " _(partial: workloads with unestablished evidence are not counted)_"
 			}
 		} else if report.SpotSavingsPartial {
-			spotText += " — _savings not counted: no spot-ready workload's cost was established_"
+			spotText += " — _savings not counted: no spot-ready workload could be established_"
 		}
 		blocks = append(blocks, Block{
 			Type: "section",
@@ -204,7 +204,7 @@ func FormatAIReport(report *advisor.Report) *Message {
 	if report.SpotSavings > 0 {
 		line := fmt.Sprintf("Spot pricing opportunity: $%.2f/mo", report.SpotSavings)
 		if report.SpotSavingsPartial {
-			line += " (partial: workloads with unestablished cost are not counted)"
+			line += " (partial: workloads with unestablished evidence are not counted)"
 		}
 		savingsLines = append(savingsLines, line)
 	} else if report.SpotSavingsPartial {

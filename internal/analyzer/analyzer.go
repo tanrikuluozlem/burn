@@ -132,8 +132,10 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 		report.SpotReadiness = CheckSpotReadiness(info.Workloads, info.Discovery.PDBs)
 
 		// assumes homogeneous cluster for spot discount lookup
+		var spotDiscount float64
 		if len(info.Nodes) > 0 {
 			sd := a.pricing.GetSpotDiscount(ctx, info.Nodes[0].InstanceType, info.Nodes[0].Region)
+			spotDiscount = sd.Discount
 			for i := range report.SpotReadiness {
 				if report.SpotReadiness[i].Status == "spot-ready" {
 					report.SpotReadiness[i].Discount = sd.Discount
@@ -156,12 +158,26 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 			report.SpotSavings = SpotSavings(established)
 			report.SpotSavingsPartial = true
 		}
+		// Mark savings as partial when disruption tolerance is unknown.
+		for _, s := range report.SpotReadiness {
+			if s.Status == "undetermined" {
+				report.SpotSavingsPartial = true
+				break
+			}
+		}
 
 		// apply real spot discount to waste analysis
 		if report.WasteAnalysis.PotentialSavings > 0 {
 			for _, s := range report.SpotReadiness {
-				if s.Status == "spot-ready" && s.Discount > 0 {
-					report.WasteAnalysis.PotentialSavings *= s.Discount
+				d := s.Discount
+				// Preserve the legacy waste estimate when PDB discovery fails.
+				if s.Status == "undetermined" {
+					d = spotDiscount
+				} else if s.Status != "spot-ready" {
+					continue
+				}
+				if d > 0 {
+					report.WasteAnalysis.PotentialSavings *= d
 					break
 				}
 			}

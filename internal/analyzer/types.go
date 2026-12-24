@@ -30,8 +30,7 @@ type CostReport struct {
 	// Spot readiness
 	SpotReadiness []SpotReadiness `json:"spot_readiness,omitempty"`
 	SpotSavings   float64         `json:"spot_savings,omitempty"`
-	// SpotSavingsPartial means SpotSavings counts only workloads whose cost was
-	// established, so it understates the opportunity.
+	// SpotSavingsPartial indicates an incomplete Spot savings estimate.
 	SpotSavingsPartial bool `json:"spot_savings_partial,omitempty"`
 }
 

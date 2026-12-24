@@ -351,7 +351,7 @@ func outputTable(report *analyzer.CostReport) {
 				fmt.Printf("\nSpot savings: $%.2f/mo (%s)%s\n",
 					report.SpotSavings, source, partialSuffix(report.SpotSavingsPartial))
 			} else if report.SpotSavingsPartial {
-				fmt.Println("\nSpot savings: none counted — no spot-ready workload's cost was established")
+				fmt.Println("\nSpot savings: none counted — no spot-ready workload could be established")
 			}
 		} else {
 			ready := 0
@@ -480,10 +480,10 @@ func interruptionLabel(rate int) string {
 	}
 }
 
-// partialSuffix marks an aggregate that counts only established costs.
+// partialSuffix labels incomplete savings estimates.
 func partialSuffix(partial bool) string {
 	if partial {
-		return " (partial: workloads with unestablished cost are not counted)"
+		return " (partial: workloads with unestablished evidence are not counted)"
 	}
 	return ""
 }

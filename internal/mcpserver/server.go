@@ -80,7 +80,7 @@ const reconcileNote = "total_estimated_cost and total_actual_cost are the author
 
 const estimatedCostNote = "A workload with cost_estimated true has no established cost: either its pods could not be attributed to it and the figure is its replica share of the namespace residual, or owner resolution was incomplete and its pod set may be short. " +
 	"Namespace and cluster totals are unaffected. Do not quote it as this workload's measured cost or derive a per-workload saving from it. " +
-	"When spot_savings_partial is true, potential_savings_monthly counts only workloads whose cost was established and understates the opportunity; it is not a complete figure."
+	"When spot_savings_partial is true, potential_savings_monthly counts only workloads Burn could establish and understates the opportunity; it is not a complete figure."
 
 const unverifiedDiskNote = "Entries in unverified_disks are billed volumes Burn could not account for because the cluster's claim or volume listing did not complete. " +
 	"They are not classified as orphaned, attached, or recoverable savings. Their cost is included in the reconciliation totals. " +

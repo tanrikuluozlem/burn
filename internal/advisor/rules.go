@@ -52,7 +52,7 @@ func calculateSpotSavings(report *analyzer.CostReport) *SavingsOpportunity {
 	if report.SpotSavings <= 0 {
 		reason := "No spot-ready workloads with pricing data"
 		if report.SpotSavingsPartial {
-			reason = "Spot-ready workloads found, but none with an established cost"
+			reason = "Spot opportunity could not be established from the available evidence"
 		}
 		return &SavingsOpportunity{
 			Type:       "spot_conversion",
@@ -63,7 +63,7 @@ func calculateSpotSavings(report *analyzer.CostReport) *SavingsOpportunity {
 
 	reason := "Move spot-ready workloads to Spot instances"
 	if report.SpotSavingsPartial {
-		reason += " (partial: workloads with unestablished cost are not counted)"
+		reason += " (partial: workloads with unestablished evidence are not counted)"
 	}
 	return &SavingsOpportunity{
 		Type:           "spot_conversion",

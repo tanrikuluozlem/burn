@@ -311,11 +311,11 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		if report.SpotSavings > 0 {
 			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready — save $%.2f/mo", ready, total, report.SpotSavings)
 			if report.SpotSavingsPartial {
-				summary += " _(partial: workloads with unestablished cost are not counted)_"
+				summary += " _(partial: workloads with unestablished evidence are not counted)_"
 			}
 		} else if report.SpotSavingsPartial {
 			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready — "+
-				"_savings not counted: no spot-ready workload's cost was established_", ready, total)
+				"_savings not counted: no spot-ready workload could be established_", ready, total)
 		} else {
 			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready", ready, total)
 		}

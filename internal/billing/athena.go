@@ -433,9 +433,16 @@ func (a *AthenaClient) executeQuery(ctx context.Context, sql string) ([][]string
 		}
 	}
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, 0, ctxErr
+	}
+
 	exec, err := a.client.GetQueryExecution(ctx, &athena.GetQueryExecutionInput{
 		QueryExecutionId: aws.String(executionID),
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, 0, ctxErr
+	}
 	if err == nil && exec.QueryExecution.Statistics != nil && exec.QueryExecution.Statistics.DataScannedInBytes != nil {
 		scanned = *exec.QueryExecution.Statistics.DataScannedInBytes
 	}

@@ -1,10 +1,12 @@
 package billing
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,16 +25,23 @@ type fakeAthena struct {
 	mu     sync.Mutex
 	starts []string // ClientRequestToken per StartQueryExecution attempt
 	stops  []string // execution id per StopQueryExecution attempt
+	execs  int
 
 	sqlByID map[string]string
 
 	stateFor   func(id string) string          // default RUNNING
+	execResult func(attempt int) (int, string) // http status, error code; "" succeeds
 	stopResult func(attempt int) (int, string) // http status, error code; "" succeeds
 	stopGate   chan struct{}                   // when set, the stop handler waits on it
 	onResults  func()                          // called before GetQueryResults replies
 	rowsFor    func(sql string) [][]string     // default: two single-column rows
 
 	polled chan string
+
+	// afterResponse runs once a response has been fully received, before the
+	// SDK deserializes it, so a test can cancel at a point where the call
+	// still succeeds.
+	afterResponse func(op string)
 }
 
 func newFake() *fakeAthena {
@@ -40,8 +49,7 @@ func newFake() *fakeAthena {
 }
 
 func (f *fakeAthena) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	target := r.Header.Get("X-Amz-Target")
-	op := target[strings.LastIndex(target, ".")+1:]
+	op := opName(r.Header.Get("X-Amz-Target"))
 
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -60,6 +68,18 @@ func (f *fakeAthena) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"QueryExecutionId": id})
 
 	case "GetQueryExecution":
+		f.mu.Lock()
+		f.execs++
+		attempt := f.execs
+		f.mu.Unlock()
+		if f.execResult != nil {
+			if code, errCode := f.execResult(attempt); errCode != "" {
+				w.WriteHeader(code)
+				writeJSON(w, map[string]any{"__type": errCode})
+				return
+			}
+		}
+
 		state := "RUNNING"
 		if f.stateFor != nil {
 			state = f.stateFor(id)
@@ -129,6 +149,32 @@ func (f *fakeAthena) startTokens() []string {
 	return append([]string(nil), f.starts...)
 }
 
+func opName(target string) string {
+	return target[strings.LastIndex(target, ".")+1:]
+}
+
+// completedResponse hands the SDK a response that has already been received in
+// full, so cancelling in afterResponse cannot abort the call in flight.
+type completedResponse struct {
+	inner *http.Client
+	f     *fakeAthena
+}
+
+func (c *completedResponse) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.inner.Do(req)
+	if err != nil || c.f.afterResponse == nil {
+		return resp, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	c.f.afterResponse(opName(req.Header.Get("X-Amz-Target")))
+	return resp, nil
+}
+
 func row(values ...string) map[string]any {
 	data := make([]any, 0, len(values))
 	for _, v := range values {
@@ -151,7 +197,7 @@ func newTestClient(t *testing.T, f *fakeAthena) *AthenaClient {
 			Region:       "us-east-1",
 			BaseEndpoint: aws.String(srv.URL),
 			Credentials:  aws.AnonymousCredentials{},
-			HTTPClient:   srv.Client(),
+			HTTPClient:   &completedResponse{inner: srv.Client(), f: f},
 		}),
 		config: AthenaConfig{
 			Database:       "db",
@@ -293,11 +339,149 @@ func TestAthenaCancelDuringResultRetrievalIssuesNoStop(t *testing.T) {
 	f.onResults = cancel
 
 	_, _, err := c.executeQuery(ctx, "SELECT 1")
-	if err == nil {
-		t.Fatal("expected the cancelled result fetch to fail")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 	if n := len(f.stopped()); n != 0 {
 		t.Errorf("stop calls = %d, want 0 once the query has succeeded", n)
+	}
+}
+
+// Establishes the property the cancellation tests below depend on: an SDK call
+// whose response has already been received still succeeds under a cancelled
+// context.
+func TestFakeCompletesSDKCallAfterCancellation(t *testing.T) {
+	f := newFake()
+	f.stateFor = succeedsImmediately
+	c := newTestClient(t, f)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.afterResponse = func(string) { cancel() }
+
+	out, err := c.client.GetQueryExecution(ctx, &athena.GetQueryExecutionInput{
+		QueryExecutionId: aws.String("qid-001"),
+	})
+	if err != nil {
+		t.Fatalf("GetQueryExecution() error = %v, want the received response to be delivered", err)
+	}
+	if out.QueryExecution.Statistics == nil {
+		t.Fatal("statistics missing, want the response deserialized in full")
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("ctx.Err() = %v, want context.Canceled", ctx.Err())
+	}
+}
+
+func TestAthenaCancelAfterResultRetrievalFails(t *testing.T) {
+	f := newFake()
+	f.stateFor = succeedsImmediately
+	c := newTestClient(t, f)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.afterResponse = func(op string) {
+		if op == "GetQueryResults" {
+			cancel()
+		}
+	}
+
+	rows, scanned, err := c.executeQuery(ctx, "SELECT 1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if rows != nil || scanned != 0 {
+		t.Errorf("rows = %v, scanned = %d, want no partial data to reach reconciliation", rows, scanned)
+	}
+	if n := len(f.stopped()); n != 0 {
+		t.Errorf("stop calls = %d, want 0 once the query has succeeded", n)
+	}
+}
+
+func TestAthenaCancelAfterStatisticsLookupFails(t *testing.T) {
+	f := newFake()
+	f.stateFor = succeedsImmediately
+	c := newTestClient(t, f)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var execs int
+	f.afterResponse = func(op string) {
+		if op != "GetQueryExecution" {
+			return
+		}
+		execs++
+		// The second lookup is the statistics read that follows result retrieval.
+		if execs == 2 {
+			cancel()
+		}
+	}
+
+	rows, scanned, err := c.executeQuery(ctx, "SELECT 1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled even though the lookup succeeded", err)
+	}
+	if rows != nil || scanned != 0 {
+		t.Errorf("rows = %v, scanned = %d, want no partial data to reach reconciliation", rows, scanned)
+	}
+	if n := len(f.stopped()); n != 0 {
+		t.Errorf("stop calls = %d, want 0 once the query has succeeded", n)
+	}
+}
+
+func TestAthenaDeadlineExpiryAfterResultRetrievalFails(t *testing.T) {
+	f := newFake()
+	f.stateFor = succeedsImmediately
+	c := newTestClient(t, f)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var retrieved bool
+	f.afterResponse = func(op string) {
+		if op == "GetQueryResults" {
+			retrieved = true
+			<-ctx.Done()
+		}
+	}
+
+	rows, scanned, err := c.executeQuery(ctx, "SELECT 1")
+	if !retrieved {
+		t.Fatal("the deadline expired before result retrieval, so the guard under test never ran")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if rows != nil || scanned != 0 {
+		t.Errorf("rows = %v, scanned = %d, want no partial data to reach reconciliation", rows, scanned)
+	}
+	if n := len(f.stopped()); n != 0 {
+		t.Errorf("stop calls = %d, want 0 once the query has succeeded", n)
+	}
+}
+
+func TestAthenaStatisticsFailureKeepsResults(t *testing.T) {
+	f := newFake()
+	f.stateFor = succeedsImmediately
+	f.execResult = func(attempt int) (int, string) {
+		if attempt == 2 {
+			return http.StatusBadRequest, "InvalidRequestException"
+		}
+		return 0, ""
+	}
+	c := newTestClient(t, f)
+
+	rows, scanned, err := c.executeQuery(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("executeQuery() error = %v, want the statistics lookup to stay best-effort", err)
+	}
+	if len(rows) != 2 || rows[0][0] != "value-1" || rows[1][0] != "value-2" {
+		t.Errorf("rows = %v, want the two data rows with the header skipped", rows)
+	}
+	if scanned != 0 {
+		t.Errorf("scanned = %d, want 0 when the statistics lookup fails", scanned)
+	}
+	if n := len(f.stopped()); n != 0 {
+		t.Errorf("stop calls = %d, want 0 on the success path", n)
 	}
 }
 

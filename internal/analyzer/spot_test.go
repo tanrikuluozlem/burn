@@ -21,7 +21,7 @@ func TestCheckSpotReadiness(t *testing.T) {
 		{Name: "safe-deploy", Namespace: "prod", Kind: "Deployment", Replicas: 3, MaxUnavailable: 0},
 	}
 
-	results := CheckSpotReadiness(workloads)
+	results := CheckSpotReadiness(workloads, collector.ReadComplete)
 
 	expected := map[string]string{
 		"web":               "spot-ready",
@@ -60,7 +60,7 @@ func TestCheckSpotReadinessGPU(t *testing.T) {
 		{Name: "cpu-only", Kind: "Deployment", Replicas: 2, HasGPU: false},
 	}
 
-	results := CheckSpotReadiness(workloads)
+	results := CheckSpotReadiness(workloads, collector.ReadComplete)
 
 	for _, r := range results {
 		switch r.Name {
@@ -104,7 +104,7 @@ func TestCheckSpotReadinessPDBZeroTolerance(t *testing.T) {
 		"moderate-pdb": "spot-ready",
 	}
 
-	results := CheckSpotReadiness(workloads)
+	results := CheckSpotReadiness(workloads, collector.ReadComplete)
 
 	for _, r := range results {
 		want, ok := expected[r.Name]

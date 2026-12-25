@@ -34,4 +34,6 @@ type Report struct {
 	GeneratedAt           time.Time        `json:"generated_at"`
 	ModelUsed             string           `json:"model_used"`
 	TokensUsed            int              `json:"tokens_used"`
+	// SpotSavingsPartial indicates an incomplete Spot savings estimate.
+	SpotSavingsPartial bool `json:"spot_savings_partial,omitempty"`
 }

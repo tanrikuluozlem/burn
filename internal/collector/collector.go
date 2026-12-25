@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/tanrikuluozlem/burn/internal/gitops"
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -63,6 +64,16 @@ func New(kubeconfig, kubecontext, namespace, prometheusURL, period string) (*Col
 }
 
 const pageSize int64 = 500
+
+// readOutcome classifies a failed listing. Continue tokens expire after a few
+// minutes and the server then answers 410, so a paged read can fail with items
+// already in hand.
+func readOutcome(read int) Completeness {
+	if read > 0 {
+		return ReadPartial
+	}
+	return ReadFailed
+}
 
 func (c *Collector) listAllNodes(ctx context.Context) ([]corev1.Node, error) {
 	var all []corev1.Node
@@ -123,7 +134,7 @@ func (c *Collector) listAllPVCs(ctx context.Context) ([]corev1.PersistentVolumeC
 	for {
 		list, err := c.client.CoreV1().PersistentVolumeClaims(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, list.Items...)
 		if list.Continue == "" {
@@ -140,7 +151,7 @@ func (c *Collector) listAllServices(ctx context.Context) ([]corev1.Service, erro
 	for {
 		list, err := c.client.CoreV1().Services(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, list.Items...)
 		if list.Continue == "" {
@@ -157,7 +168,7 @@ func (c *Collector) listAllIngresses(ctx context.Context) ([]networkingv1.Ingres
 	for {
 		list, err := c.client.NetworkingV1().Ingresses(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, list.Items...)
 		if list.Continue == "" {
@@ -168,7 +179,21 @@ func (c *Collector) listAllIngresses(ctx context.Context) ([]networkingv1.Ingres
 	return all, nil
 }
 
+// Collect reads the cluster without recording execution metadata.
 func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
+	return c.collect(ctx, false)
+}
+
+// CollectWithExecutionMetadata also records the identity and controller
+// metadata a later change would be written against.
+//
+// The choice belongs to the call: serve keeps one Collector for the life of
+// the process and answers Slack requests from it concurrently.
+func (c *Collector) CollectWithExecutionMetadata(ctx context.Context) (*ClusterInfo, error) {
+	return c.collect(ctx, true)
+}
+
+func (c *Collector) collect(ctx context.Context, execMeta bool) (*ClusterInfo, error) {
 	nodeItems, err := c.listAllNodes(ctx)
 	if err != nil {
 		return nil, err
@@ -184,7 +209,7 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 	}
 
 	// Build ReplicaSet owner index for Deployment ownership resolution
-	rsOwners := c.buildRSOwnerIndex(ctx)
+	rsOwners, rsRead := c.buildRSOwnerIndex(ctx)
 
 	// group pods by node
 	podsByNode := make(map[string][]PodInfo)
@@ -212,14 +237,19 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 
 	// Collect PVCs and resolve cloud disk IDs from PersistentVolumes
 	pvcs, err := c.listAllPVCs(ctx)
+	pvcRead := ReadComplete
 	if err != nil {
+		pvcRead = readOutcome(len(pvcs))
 		log.Printf("warning: failed to list PVCs: %v", err)
 	}
 
 	// Build PV name → cloud disk ID map
 	pvDiskIDs := make(map[string]string)
 	pvList, pvErr := c.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	pvRead := ReadComplete
 	if pvErr != nil {
+		// Unpaged, so there is no partial result to keep.
+		pvRead = ReadFailed
 		log.Printf("warning: failed to list PVs: %v", pvErr)
 	} else {
 		for _, pv := range pvList.Items {
@@ -255,7 +285,9 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 
 	// Collect LoadBalancer services
 	services, err := c.listAllServices(ctx)
+	svcRead := ReadComplete
 	if err != nil {
+		svcRead = readOutcome(len(services))
 		log.Printf("warning: failed to list services: %v", err)
 	}
 	var lbInfos []LBServiceInfo
@@ -285,7 +317,9 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 
 	// Collect Ingress-based load balancers (ALB/NLB via Ingress controller)
 	ingresses, err := c.listAllIngresses(ctx)
+	ingRead := ReadComplete
 	if err != nil {
+		ingRead = readOutcome(len(ingresses))
 		log.Printf("warning: failed to list ingresses: %v", err)
 	}
 	for _, ing := range ingresses {
@@ -307,7 +341,7 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 	}
 
 	// Collect workloads (Deployments + StatefulSets) for spot-readiness
-	workloads, err := c.collectWorkloads(ctx)
+	workloads, pdbRead, err := c.collectWorkloads(ctx, execMeta)
 	if err != nil {
 		log.Printf("warning: failed to collect workloads: %v", err)
 	}
@@ -319,6 +353,9 @@ func (c *Collector) Collect(ctx context.Context) (*ClusterInfo, error) {
 		PVCs:          pvcInfos,
 		LoadBalancers: lbInfos,
 		Workloads:     workloads,
+		Discovery: Discovery{Services: svcRead, Ingresses: ingRead, PDBs: pdbRead,
+			PVCs: pvcRead, PVs: pvRead, ReplicaSets: rsRead,
+			Namespace: c.namespace},
 	}, nil
 }
 
@@ -585,14 +622,14 @@ type rsOwner struct {
 }
 
 // buildRSOwnerIndex indexes ReplicaSet controller owners for Deployment resolution.
-func (c *Collector) buildRSOwnerIndex(ctx context.Context) map[string]rsOwner {
+func (c *Collector) buildRSOwnerIndex(ctx context.Context) (map[string]rsOwner, Completeness) {
 	index := make(map[string]rsOwner)
 	opts := metav1.ListOptions{Limit: pageSize}
 	for {
 		list, err := c.client.AppsV1().ReplicaSets(c.namespace).List(ctx, opts)
 		if err != nil {
 			log.Printf("warning: failed to list ReplicaSets: %v", err)
-			return index
+			return index, readOutcome(len(index))
 		}
 		for _, rs := range list.Items {
 			owner := metav1.GetControllerOfNoCopy(&rs)
@@ -606,7 +643,7 @@ func (c *Collector) buildRSOwnerIndex(ctx context.Context) map[string]rsOwner {
 		}
 		opts.Continue = list.Continue
 	}
-	return index
+	return index, ReadComplete
 }
 
 func parsePod(pod corev1.Pod, rsOwners map[string]rsOwner) PodInfo {
@@ -656,15 +693,17 @@ func resolveWorkloadOwner(pod *corev1.Pod, rsOwners map[string]rsOwner) (string,
 	}
 }
 
-func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error) {
+func (c *Collector) collectWorkloads(ctx context.Context, execMeta bool) ([]WorkloadInfo, Completeness, error) {
 	var workloads []WorkloadInfo
 
 	// List PDBs first — we'll match them to workloads by selector
 	var pdbs []policyv1.PodDisruptionBudget
+	pdbRead := ReadComplete
 	opts := metav1.ListOptions{Limit: pageSize}
 	for {
 		list, err := c.client.PolicyV1().PodDisruptionBudgets(c.namespace).List(ctx, opts)
 		if err != nil {
+			pdbRead = readOutcome(len(pdbs))
 			log.Printf("warning: failed to list PDBs: %v", err)
 			break
 		}
@@ -680,7 +719,7 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 	for {
 		list, err := c.client.AppsV1().Deployments(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return nil, pdbRead, err
 		}
 		for _, d := range list.Items {
 			w := WorkloadInfo{
@@ -698,6 +737,11 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 
 			// priority class
 			w.PriorityClass = d.Spec.Template.Spec.PriorityClassName
+			if execMeta {
+				w.UID, w.ResourceVersion, w.Generation = string(d.UID), d.ResourceVersion, d.Generation
+				w.Labels, w.Annotations, w.Containers = executionMetadata(
+					d.Labels, d.Annotations, d.Spec.Template.Spec.Containers)
+			}
 
 			w.HasGPU = hasGPURequest(d.Spec.Template.Spec.Containers)
 
@@ -722,7 +766,7 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 	for {
 		list, err := c.client.AppsV1().StatefulSets(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return nil, pdbRead, err
 		}
 		for _, s := range list.Items {
 			w := WorkloadInfo{
@@ -737,6 +781,11 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 			w.HasLocalStorage = hasLocalStorage(s.Spec.Template.Spec.Volumes) || len(s.Spec.VolumeClaimTemplates) > 0
 			w.HasGPU = hasGPURequest(s.Spec.Template.Spec.Containers)
 			w.PriorityClass = s.Spec.Template.Spec.PriorityClassName
+			if execMeta {
+				w.UID, w.ResourceVersion, w.Generation = string(s.UID), s.ResourceVersion, s.Generation
+				w.Labels, w.Annotations, w.Containers = executionMetadata(
+					s.Labels, s.Annotations, s.Spec.Template.Spec.Containers)
+			}
 			w.PDBMinAvailable, w.PDBMaxUnavailable, w.PDBFound, w.PDBUsesMaxUnavailable = matchPDB(pdbs, s.Spec.Selector.MatchLabels, w.Replicas)
 			workloads = append(workloads, w)
 		}
@@ -751,7 +800,7 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 	for {
 		list, err := c.client.AppsV1().DaemonSets(c.namespace).List(ctx, opts)
 		if err != nil {
-			return nil, err
+			return nil, pdbRead, err
 		}
 		for _, ds := range list.Items {
 			w := WorkloadInfo{
@@ -763,6 +812,11 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 			w.HasLocalStorage = hasLocalStorage(ds.Spec.Template.Spec.Volumes)
 			w.HasGPU = hasGPURequest(ds.Spec.Template.Spec.Containers)
 			w.PriorityClass = ds.Spec.Template.Spec.PriorityClassName
+			if execMeta {
+				w.UID, w.ResourceVersion, w.Generation = string(ds.UID), ds.ResourceVersion, ds.Generation
+				w.Labels, w.Annotations, w.Containers = executionMetadata(
+					ds.Labels, ds.Annotations, ds.Spec.Template.Spec.Containers)
+			}
 			if ds.Spec.Selector != nil {
 				w.PDBMinAvailable, w.PDBMaxUnavailable, w.PDBFound, w.PDBUsesMaxUnavailable = matchPDB(pdbs, ds.Spec.Selector.MatchLabels, w.Replicas)
 			}
@@ -774,7 +828,7 @@ func (c *Collector) collectWorkloads(ctx context.Context) ([]WorkloadInfo, error
 		opts.Continue = list.Continue
 	}
 
-	return workloads, nil
+	return workloads, pdbRead, nil
 }
 
 func hasGPURequest(containers []corev1.Container) bool {
@@ -842,4 +896,60 @@ func resolveIntOrPercent(val *intstr.IntOrString, total int32) int32 {
 		return 0
 	}
 	return int32(math.Ceil(float64(pct) * float64(total) / 100.0))
+}
+
+// Both lists are allowlists: a credential in a custom annotation and a contact
+// address in a custom label are alike never collected.
+var (
+	recordedAnnotations = allowed(gitops.OwnershipAnnotations())
+	recordedLabels      = allowed(gitops.OwnershipLabels())
+)
+
+func allowed(keys []string) map[string]bool {
+	m := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		m[k] = true
+	}
+	return m
+}
+
+// pick copies the allowlisted entries, leaving the map nil when none matched
+// so "nothing was recorded" does not read as an empty record.
+func pick(from map[string]string, keys map[string]bool) map[string]string {
+	var kept map[string]string
+	for k, v := range from {
+		if !keys[k] {
+			continue
+		}
+		if kept == nil {
+			kept = make(map[string]string, len(keys))
+		}
+		kept[k] = v
+	}
+	return kept
+}
+
+// executionMetadata copies the parts of a controller a later change would be
+// written against, returning nil maps when there is nothing to record.
+func executionMetadata(labels, annotations map[string]string, containers []corev1.Container) (map[string]string, map[string]string, []ContainerSpec) {
+	keptLabels := pick(labels, recordedLabels)
+	keptAnnotations := pick(annotations, recordedAnnotations)
+
+	var specs []ContainerSpec
+	for _, c := range containers {
+		// Cpu() and Memory() return a zero quantity for an absent request, so
+		// presence is read from the map rather than inferred from the figure.
+		_, cpuSet := c.Resources.Requests[corev1.ResourceCPU]
+		_, memSet := c.Resources.Requests[corev1.ResourceMemory]
+		specs = append(specs, ContainerSpec{
+			Name:             c.Name,
+			CPURequest:       c.Resources.Requests.Cpu().MilliValue(),
+			CPULimit:         c.Resources.Limits.Cpu().MilliValue(),
+			MemoryRequest:    c.Resources.Requests.Memory().Value(),
+			MemoryLimit:      c.Resources.Limits.Memory().Value(),
+			CPURequestSet:    cpuSet,
+			MemoryRequestSet: memSet,
+		})
+	}
+	return keptLabels, keptAnnotations, specs
 }

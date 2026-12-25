@@ -30,6 +30,8 @@ type CostReport struct {
 	// Spot readiness
 	SpotReadiness []SpotReadiness `json:"spot_readiness,omitempty"`
 	SpotSavings   float64         `json:"spot_savings,omitempty"`
+	// SpotSavingsPartial indicates an incomplete Spot savings estimate.
+	SpotSavingsPartial bool `json:"spot_savings_partial,omitempty"`
 }
 
 type NodeCost struct {

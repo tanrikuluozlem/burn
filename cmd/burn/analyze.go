@@ -335,9 +335,23 @@ func outputTable(report *analyzer.CostReport) {
 					ofmt.Truncate(s.Name, 25), ofmt.Truncate(s.Namespace, 15), s.Kind, s.Replicas, s.Status, discount, interrupt, ofmt.Truncate(s.Reason, 40))
 			}
 			w.Flush()
+			undetermined := 0
+			for _, s := range report.SpotReadiness {
+				if s.Status == "undetermined" {
+					undetermined++
+				}
+			}
+			if undetermined > 0 {
+				fmt.Printf("\n%d workload(s) undetermined: pod disruption budgets were not fully read, "+
+					"so their disruption tolerance is unestablished and they carry no savings here\n",
+					undetermined)
+			}
 			if report.SpotSavings > 0 {
 				source := spotPricingSource(report.SpotReadiness)
-				fmt.Printf("\nSpot savings: $%.2f/mo (%s)\n", report.SpotSavings, source)
+				fmt.Printf("\nSpot savings: $%.2f/mo (%s)%s\n",
+					report.SpotSavings, source, partialSuffix(report.SpotSavingsPartial))
+			} else if report.SpotSavingsPartial {
+				fmt.Println("\nSpot savings: none counted — no spot-ready workload could be established")
 			}
 		} else {
 			ready := 0
@@ -348,7 +362,11 @@ func outputTable(report *analyzer.CostReport) {
 			}
 			total := len(report.SpotReadiness)
 			if report.SpotSavings > 0 {
-				fmt.Printf("\nSpot-ready: %d/%d workloads, save $%.2f/mo (use --spot for details)\n", ready, total, report.SpotSavings)
+				fmt.Printf("\nSpot-ready: %d/%d workloads, save $%.2f/mo%s (use --spot for details)\n",
+					ready, total, report.SpotSavings, partialSuffix(report.SpotSavingsPartial))
+			} else if report.SpotSavingsPartial {
+				fmt.Printf("\nSpot-ready: %d/%d workloads, savings not counted%s (use --spot for details)\n",
+					ready, total, partialSuffix(true))
 			} else {
 				fmt.Printf("\nSpot-ready: %d/%d workloads (use --spot for details)\n", ready, total)
 			}
@@ -462,6 +480,14 @@ func interruptionLabel(rate int) string {
 	}
 }
 
+// partialSuffix labels incomplete savings estimates.
+func partialSuffix(partial bool) string {
+	if partial {
+		return " (partial: workloads with unestablished evidence are not counted)"
+	}
+	return ""
+}
+
 func spotPricingSource(results []analyzer.SpotReadiness) string {
 	for _, r := range results {
 		if r.Status == "spot-ready" {
@@ -500,7 +526,9 @@ func outputAIReport(report *advisor.Report) {
 		fmt.Printf("Rightsizing allocation opportunity: $%.2f/mo\n", report.RightSizingSavings)
 	}
 	if report.SpotSavings > 0 {
-		fmt.Printf("Spot pricing opportunity: $%.2f/mo\n", report.SpotSavings)
+		fmt.Printf("Spot pricing opportunity: $%.2f/mo%s\n", report.SpotSavings, partialSuffix(report.SpotSavingsPartial))
+	} else if report.SpotSavingsPartial {
+		fmt.Printf("Spot pricing opportunity: not counted%s\n", partialSuffix(true))
 	}
 	if report.ConsolidationSavings > 0 {
 		fmt.Printf("Consolidation opportunity: $%.2f/mo\n", report.ConsolidationSavings)

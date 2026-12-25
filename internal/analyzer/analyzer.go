@@ -118,11 +118,24 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 
 	if len(info.Workloads) > 0 && hasCloud {
 		assignWorkloadCosts(info.Workloads, allPods, report.Namespaces)
-		report.SpotReadiness = CheckSpotReadiness(info.Workloads)
+		// An incomplete ReplicaSet index can leave a Deployment's pod set
+		// short with nothing to show for it, so its cost is no better than
+		// the residual estimate.
+		ownersResolved := info.Discovery.ReplicaSets.Established()
+		if !ownersResolved {
+			for i := range info.Workloads {
+				if info.Workloads[i].Kind == "Deployment" {
+					info.Workloads[i].CostEstimated = true
+				}
+			}
+		}
+		report.SpotReadiness = CheckSpotReadiness(info.Workloads, info.Discovery.PDBs)
 
 		// assumes homogeneous cluster for spot discount lookup
+		var spotDiscount float64
 		if len(info.Nodes) > 0 {
 			sd := a.pricing.GetSpotDiscount(ctx, info.Nodes[0].InstanceType, info.Nodes[0].Region)
+			spotDiscount = sd.Discount
 			for i := range report.SpotReadiness {
 				if report.SpotReadiness[i].Status == "spot-ready" {
 					report.SpotReadiness[i].Discount = sd.Discount
@@ -132,12 +145,39 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 			}
 		}
 		report.SpotSavings = SpotSavings(report.SpotReadiness)
+		// The residual splits by replica count, so an ineligible workload's
+		// cost lands on eligible ones and overstates the opportunity. Only
+		// established costs may back the aggregate.
+		if !ownersResolved {
+			established := make([]SpotReadiness, 0, len(report.SpotReadiness))
+			for _, s := range report.SpotReadiness {
+				if !s.CostEstimated {
+					established = append(established, s)
+				}
+			}
+			report.SpotSavings = SpotSavings(established)
+			report.SpotSavingsPartial = true
+		}
+		// Mark savings as partial when disruption tolerance is unknown.
+		for _, s := range report.SpotReadiness {
+			if s.Status == "undetermined" {
+				report.SpotSavingsPartial = true
+				break
+			}
+		}
 
 		// apply real spot discount to waste analysis
 		if report.WasteAnalysis.PotentialSavings > 0 {
 			for _, s := range report.SpotReadiness {
-				if s.Status == "spot-ready" && s.Discount > 0 {
-					report.WasteAnalysis.PotentialSavings *= s.Discount
+				d := s.Discount
+				// Preserve the legacy waste estimate when PDB discovery fails.
+				if s.Status == "undetermined" {
+					d = spotDiscount
+				} else if s.Status != "spot-ready" {
+					continue
+				}
+				if d > 0 {
+					report.WasteAnalysis.PotentialSavings *= d
 					break
 				}
 			}
@@ -453,6 +493,7 @@ func assignWorkloadCosts(workloads []collector.WorkloadInfo, pods []PodEfficienc
 		var totalReplicas int32
 		for _, e := range entries {
 			totalReplicas += e.replicas
+			workloads[e.index].CostEstimated = true
 		}
 		if totalReplicas == 0 {
 			continue

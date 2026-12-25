@@ -17,9 +17,15 @@ type SpotReadiness struct {
 	Discount         float64 `json:"discount,omitempty"`
 	InterruptionRate int     `json:"interruption_rate,omitempty"`
 	PricingSource    string  `json:"pricing_source,omitempty"`
+	// CostEstimated means MonthlyCost is a residual share or an attribution
+	// taken while owner resolution was incomplete.
+	CostEstimated bool `json:"cost_estimated,omitempty"`
 }
 
-func CheckSpotReadiness(workloads []collector.WorkloadInfo) []SpotReadiness {
+// CheckSpotReadiness judges each workload against the interruption a spot node
+// brings. A budget that was never read is not a budget that does not exist, so
+// pdbs short of complete leaves a workload undetermined, not recommended.
+func CheckSpotReadiness(workloads []collector.WorkloadInfo, pdbs collector.Completeness) []SpotReadiness {
 	var results []SpotReadiness
 
 	for _, w := range workloads {
@@ -28,7 +34,7 @@ func CheckSpotReadiness(workloads []collector.WorkloadInfo) []SpotReadiness {
 			Namespace:   w.Namespace,
 			Kind:        w.Kind,
 			Replicas:    w.Replicas,
-			MonthlyCost: w.MonthlyCost,
+			MonthlyCost: w.MonthlyCost, CostEstimated: w.CostEstimated,
 		}
 
 		if w.PriorityClass == "system-cluster-critical" || w.PriorityClass == "system-node-critical" {
@@ -86,6 +92,14 @@ func CheckSpotReadiness(workloads []collector.WorkloadInfo) []SpotReadiness {
 				results = append(results, r)
 				continue
 			}
+		}
+
+		// Last: every check above is established from the workload itself.
+		if !pdbs.Established() {
+			r.Status = "undetermined"
+			r.Reason = "pod disruption budgets were not fully read — disruption tolerance is unestablished"
+			results = append(results, r)
+			continue
 		}
 
 		r.Status = "spot-ready"

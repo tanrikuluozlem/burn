@@ -92,6 +92,7 @@ func (a *Advisor) Analyze(ctx context.Context, report *analyzer.CostReport, focu
 		Summary:               summary,
 		TotalPotentialSavings: savings.TotalSavings(),
 		SpotSavings:           savings.ApplicableSavings(savings.SpotConversion),
+		SpotSavingsPartial:    report.SpotSavingsPartial,
 		ConsolidationSavings:  savings.ApplicableSavings(savings.NodeConsolidation),
 		RightSizingSavings:    savings.ApplicableSavings(savings.RightSizing),
 		GeneratedAt:           time.Now().UTC(),

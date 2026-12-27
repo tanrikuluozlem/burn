@@ -303,7 +303,7 @@ func toolSpecs() []ToolSpec {
 				},
 				"path": {
 					Type:        "string",
-					Description: "Dot-separated field path. Omit for the whole record.",
+					Description: "Dot-separated field path. Omitting it reads the whole record, which a scoped investigation refuses on workload evidence along with the whole workloads array; name a top-level field such as not_collected or a single workloads.<index> instead.",
 				},
 			},
 			Required: []string{"evidence_id"},
@@ -405,7 +405,7 @@ func planProperty() Property {
 				Enum:        confidenceLevels,
 			},
 			"blockers":                  stringList("Blockers copied from the cited workload."),
-			"unsupported_prerequisites": stringList("Every entry of the cited evidence's not_collected, copied in the same order."),
+			"unsupported_prerequisites": stringList("Every entry of the cited evidence's not_collected, copied in the same order. Read it with get_evidence at path not_collected."),
 		},
 		Required: []string{"schema_version", "id", "created_at", "goal", "readiness", "target",
 			"confidence", "unsupported_prerequisites"},

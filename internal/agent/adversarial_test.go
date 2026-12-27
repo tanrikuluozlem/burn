@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -775,6 +776,29 @@ func TestScopeRefusesOutOfScopeEvidenceRetrieval(t *testing.T) {
 	}
 	if len(page.Workloads) != 1 || page.Workloads[0].Name != "api" {
 		t.Errorf("listing returned %d workloads, want only the authorised one", len(page.Workloads))
+	}
+
+	for _, path := range []string{"", "workloads"} {
+		if _, err := l.GetEvidence(evidenceQuery{EvidenceID: rec.ID, Path: path}); err == nil {
+			t.Errorf("path %q was readable under a scoped investigation", path)
+		}
+	}
+
+	// The path the submit_plan schema documents has to work under the same scope.
+	want := decodeWorkloadEvidence(t, rec).NotCollected
+	if len(want) == 0 {
+		t.Fatal("fixture has an empty not_collected, so the read proves nothing")
+	}
+	frag, err := l.GetEvidence(evidenceQuery{EvidenceID: rec.ID, Path: "not_collected"})
+	if err != nil {
+		t.Fatalf("not_collected is unreadable under scope: %v", err)
+	}
+	var got []string
+	if err := json.Unmarshal(frag.Data, &got); err != nil {
+		t.Fatalf("decode not_collected: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("not_collected = %v, want %v", got, want)
 	}
 }
 

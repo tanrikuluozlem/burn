@@ -408,6 +408,56 @@ func TestCompleteSendsTheSavingsPathContract(t *testing.T) {
 	}
 }
 
+// The prerequisite list lives at the record root, which a scoped investigation
+// cannot reach with a whole-record read, so both tools have to say so.
+func TestCompleteSendsTheEvidenceRetrievalContract(t *testing.T) {
+	m, sent, _ := modelServer(t, http.StatusOK, textReply("ok"))
+	if _, err := m.Complete(context.Background(), Request{
+		Messages:        []Message{userMessage(textBlock("hi"))},
+		Tools:           toolSpecs(),
+		MaxOutputTokens: 100,
+	}); err != nil {
+		t.Fatalf("Complete error = %v", err)
+	}
+
+	var path, prerequisites string
+	for _, raw := range sent.Tools {
+		var tool struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Description string `json:"description"`
+					Properties  map[string]struct {
+						Description string `json:"description"`
+					} `json:"properties"`
+				} `json:"properties"`
+			} `json:"input_schema"`
+		}
+		if err := json.Unmarshal(raw, &tool); err != nil {
+			t.Fatalf("tool is not JSON: %v", err)
+		}
+		switch tool.Name {
+		case toolGetEvidence:
+			path = tool.InputSchema.Properties["path"].Description
+		case toolSubmitPlan:
+			prerequisites = tool.InputSchema.Properties["plan"].Properties["unsupported_prerequisites"].Description
+		}
+	}
+
+	for _, meaning := range []string{
+		"whole record", "scoped", "workload evidence", "workloads array", "not_collected",
+	} {
+		if !strings.Contains(strings.ToLower(path), meaning) {
+			t.Errorf("get_evidence path %q no longer conveys %q", path, meaning)
+		}
+	}
+	for _, meaning := range []string{toolGetEvidence, "not_collected"} {
+		if !strings.Contains(prerequisites, meaning) {
+			t.Errorf("unsupported_prerequisites %q no longer conveys %q", prerequisites, meaning)
+		}
+	}
+}
+
 func TestCompleteReturnsToolCallsWithProviderIdentity(t *testing.T) {
 	reply := `{"id":"msg_2","type":"message","role":"assistant","model":"m","content":[
 		{"type":"text","text":"looking"},

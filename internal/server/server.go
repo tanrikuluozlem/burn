@@ -247,9 +247,13 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	idlePercent := 0.0
-	if report.MonthlyCost > 0 {
-		idlePercent = (report.TotalIdleCost / report.MonthlyCost) * 100
+	idleText := "unavailable (namespaced analysis)"
+	if report.TotalIdleCost != nil {
+		idlePercent := 0.0
+		if report.MonthlyCost > 0 {
+			idlePercent = (*report.TotalIdleCost / report.MonthlyCost) * 100
+		}
+		idleText = fmt.Sprintf("$%.2f (%.0f%%)", *report.TotalIdleCost, idlePercent)
 	}
 
 	header := "*Kubernetes Cost Report*"
@@ -257,10 +261,10 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		header = fmt.Sprintf("*Kubernetes Cost Report (%s avg)*", report.Period)
 	}
 	summary := fmt.Sprintf("%s\n"+
-		"💰 Monthly: $%.2f | Idle: $%.2f (%.0f%%)\n"+
+		"💰 Monthly: $%.2f | Idle: %s\n"+
 		"📦 Nodes: %d | Pods: %d",
 		header,
-		report.MonthlyCost, report.TotalIdleCost, idlePercent,
+		report.MonthlyCost, idleText,
 		report.TotalNodes, report.TotalPods)
 
 	hasPrometheus := report.MetricsSource == "prometheus"
@@ -276,8 +280,8 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 				summary += fmt.Sprintf("\n• `%s` — %d pods — $%.2f/mo", ns.Name, ns.PodCount, ns.MonthlyCost)
 			}
 		}
-		if report.TotalIdleCost > 0 {
-			summary += fmt.Sprintf("\n• _Idle (unallocated)_ — $%.2f/mo", report.TotalIdleCost)
+		if report.TotalIdleCost != nil && *report.TotalIdleCost > 0 {
+			summary += fmt.Sprintf("\n• _Idle (unallocated)_ — $%.2f/mo", *report.TotalIdleCost)
 		}
 		summary += fmt.Sprintf("\n*Total: $%.2f/mo*", report.MonthlyCost)
 	}

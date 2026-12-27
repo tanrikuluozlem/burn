@@ -1,10 +1,14 @@
 package advisor
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tanrikuluozlem/burn/internal/analyzer"
 )
+
+func f64(v float64) *float64 { return &v }
 
 func TestCalculateSpotSavings(t *testing.T) {
 	tests := []struct {
@@ -67,9 +71,9 @@ func TestCalculateConsolidationSavings(t *testing.T) {
 		{
 			name: "high idle cluster - should consolidate",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.40}, // 60% used
-				{Name: "node-2", MonthlyPrice: 70, IdlePercent: 0.70},  // 30% used - most idle
-				{Name: "node-3", MonthlyPrice: 100, IdlePercent: 0.45}, // 55% used
+				{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.40)}, // 60% used
+				{Name: "node-2", MonthlyPrice: 70, IdlePercent: f64(0.70)},  // 30% used - most idle
+				{Name: "node-3", MonthlyPrice: 100, IdlePercent: f64(0.45)}, // 55% used
 			},
 			wantApplicable: true,
 			wantSavings:    70, // remove node-2
@@ -77,31 +81,31 @@ func TestCalculateConsolidationSavings(t *testing.T) {
 		{
 			name: "low idle cluster - should NOT consolidate",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.25}, // 75% used
-				{Name: "node-2", MonthlyPrice: 100, IdlePercent: 0.20}, // 80% used
+				{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.25)}, // 75% used
+				{Name: "node-2", MonthlyPrice: 100, IdlePercent: f64(0.20)}, // 80% used
 			},
 			wantApplicable: false,
 		},
 		{
 			name: "single node - cannot consolidate",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.80}, // 20% used
+				{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.80)}, // 20% used
 			},
 			wantApplicable: false,
 		},
 		{
 			name: "most idle node below 50% - should NOT consolidate",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.45}, // 55% used
-				{Name: "node-2", MonthlyPrice: 100, IdlePercent: 0.40}, // 60% used
+				{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.45)}, // 55% used
+				{Name: "node-2", MonthlyPrice: 100, IdlePercent: f64(0.40)}, // 60% used
 			},
 			wantApplicable: false,
 		},
 		{
 			name: "remaining nodes cannot absorb workload - should NOT consolidate",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.55}, // 45% used - most idle
-				{Name: "node-2", MonthlyPrice: 100, IdlePercent: 0.35}, // 65% used
+				{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.55)}, // 45% used - most idle
+				{Name: "node-2", MonthlyPrice: 100, IdlePercent: f64(0.35)}, // 65% used
 			},
 			// Remove node-1: node-2 would become 65% + 45% = 110% → overloaded
 			wantApplicable: false,
@@ -110,7 +114,7 @@ func TestCalculateConsolidationSavings(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			report := &analyzer.CostReport{Nodes: tt.nodes}
+			report := &analyzer.CostReport{Nodes: tt.nodes, TotalIdleCost: f64(0)}
 			result := calculateConsolidationSavings(report)
 
 			if result.Applicable != tt.wantApplicable {
@@ -134,8 +138,8 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 		{
 			name: "low CPU and memory - should right-size",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, CPURequested: 0.20, MemRequested: 0.25},
-				{Name: "node-2", MonthlyPrice: 100, CPURequested: 0.30, MemRequested: 0.30},
+				{Name: "node-1", MonthlyPrice: 100, CPURequested: f64(0.20), MemRequested: f64(0.25)},
+				{Name: "node-2", MonthlyPrice: 100, CPURequested: f64(0.30), MemRequested: f64(0.30)},
 			},
 			wantApplicable: true,
 			wantSavings:    100, // (100+100) * 0.50
@@ -144,8 +148,8 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 		{
 			name: "high memory - should NOT right-size",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, CPURequested: 0.20, MemRequested: 0.65},
-				{Name: "node-2", MonthlyPrice: 100, CPURequested: 0.30, MemRequested: 0.75},
+				{Name: "node-1", MonthlyPrice: 100, CPURequested: f64(0.20), MemRequested: f64(0.65)},
+				{Name: "node-2", MonthlyPrice: 100, CPURequested: f64(0.30), MemRequested: f64(0.75)},
 			},
 			wantApplicable: false,
 			wantNodes:      0,
@@ -153,7 +157,7 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 		{
 			name: "low memory but high CPU - should NOT right-size",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, CPURequested: 0.85, MemRequested: 0.25},
+				{Name: "node-1", MonthlyPrice: 100, CPURequested: f64(0.85), MemRequested: f64(0.25)},
 			},
 			wantApplicable: false,
 			wantNodes:      0,
@@ -161,8 +165,8 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 		{
 			name: "mixed nodes - only low-util node right-sized",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, CPURequested: 0.20, MemRequested: 0.25},
-				{Name: "node-2", MonthlyPrice: 100, CPURequested: 0.70, MemRequested: 0.70},
+				{Name: "node-1", MonthlyPrice: 100, CPURequested: f64(0.20), MemRequested: f64(0.25)},
+				{Name: "node-2", MonthlyPrice: 100, CPURequested: f64(0.70), MemRequested: f64(0.70)},
 			},
 			wantApplicable: true,
 			wantSavings:    50, // only node-1: 100 * 0.50
@@ -171,7 +175,7 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 		{
 			name: "exactly at threshold (40%) - should NOT right-size",
 			nodes: []analyzer.NodeCost{
-				{Name: "node-1", MonthlyPrice: 100, CPURequested: 0.40, MemRequested: 0.40},
+				{Name: "node-1", MonthlyPrice: 100, CPURequested: f64(0.40), MemRequested: f64(0.40)},
 			},
 			wantApplicable: false,
 			wantNodes:      0,
@@ -180,7 +184,7 @@ func TestCalculateRightSizingSavings(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			report := &analyzer.CostReport{Nodes: tt.nodes, MetricsSource: "requests"}
+			report := &analyzer.CostReport{Nodes: tt.nodes, MetricsSource: "requests", TotalIdleCost: f64(0)}
 			result := calculateRightSizingSavings(report)
 
 			if result.Applicable != tt.wantApplicable {
@@ -321,8 +325,9 @@ func TestRightSizingNoperiodSuppression(t *testing.T) {
 func TestRightSizingNodeFallbackUnchanged(t *testing.T) {
 	report := &analyzer.CostReport{
 		MetricsSource: "requests",
+		TotalIdleCost: f64(0),
 		Nodes: []analyzer.NodeCost{
-			{Name: "node-1", CPURequested: 0.20, MemRequested: 0.20, MonthlyPrice: 100},
+			{Name: "node-1", CPURequested: f64(0.20), MemRequested: f64(0.20), MonthlyPrice: 100},
 		},
 	}
 	result := calculateRightSizingSavings(report)
@@ -447,5 +452,108 @@ func TestIndividualSavingsFields(t *testing.T) {
 				t.Errorf("TotalSavings = %.2f, want %.2f", got, tt.wantTotal)
 			}
 		})
+	}
+}
+
+// Node idle and node utilization are withheld for a namespaced read, so the
+// opportunities derived from them decline rather than report a distorted figure.
+func TestNodeOpportunitiesDeclineWithoutNodeIdle(t *testing.T) {
+	// A namespaced read leaves the report-level idle unset.
+	report := &analyzer.CostReport{
+		MonthlyCost: 200,
+		Nodes: []analyzer.NodeCost{
+			{Name: "node-1", MonthlyPrice: 100},
+			{Name: "node-2", MonthlyPrice: 100},
+		},
+	}
+	if report.TotalIdleCost != nil {
+		t.Fatal("fixture must leave TotalIdleCost unset")
+	}
+
+	// The reason must say the figure is unavailable, not that the cluster is healthy.
+	got := calculateConsolidationSavings(report)
+	if got.Applicable || !strings.Contains(got.Reason, "unavailable") {
+		t.Errorf("consolidation = %+v, want it declined as unavailable", got)
+	}
+	rs := calculateNodeRightSizingSavings(report)
+	if rs.Applicable || !strings.Contains(rs.Reason, "unavailable") {
+		t.Errorf("node right-sizing = %+v, want it declined as unavailable", rs)
+	}
+}
+
+// Prometheus pod right-sizing reads pod requests and usage, so a namespaced
+// read does not affect it.
+func TestPodRightSizingSurvivesAWithheldNodeIdle(t *testing.T) {
+	pod := analyzer.PodEfficiency{
+		Name: "api-1", Namespace: "prod",
+		CPURequest: 2000, CPUUsage: 0.3, CPUEfficiency: 0.15, CPUCost: 40,
+		CPUP95Usage: 0.3, CPUP95Available: true,
+		MemRequest: 4 << 30, MemUsage: 1 << 30, MemEfficiency: 0.25, RAMCost: 20,
+		MemoryP95Usage: 1 << 30, MemP95Available: true,
+	}
+	report := &analyzer.CostReport{
+		MetricsSource: "prometheus",
+		MonthlyCost:   200,
+		Nodes:         []analyzer.NodeCost{{Name: "node-1", MonthlyPrice: 100}},
+		AllPods:       []analyzer.PodEfficiency{pod},
+	}
+
+	got := calculateRightSizingSavings(report)
+	if !got.Applicable || got.MonthlySavings <= 0 {
+		t.Errorf("right-sizing = %+v, want the pod-level opportunity to survive", got)
+	}
+}
+
+// A node the analyzer could not price leaves its own figures unset on an
+// otherwise cluster-wide report. The node heuristics must still run.
+func TestNodeOpportunitiesSurviveAnUnpricedNode(t *testing.T) {
+	report := &analyzer.CostReport{
+		MonthlyCost:   1460,
+		TotalIdleCost: f64(619.03),
+		WasteAnalysis: &analyzer.WasteAnalysis{},
+		Nodes: []analyzer.NodeCost{
+			{Name: "ok1", MonthlyPrice: 730, IdlePercent: f64(0.70), CPURequested: f64(0.25), MemRequested: f64(0.25)},
+			{Name: "ok2", MonthlyPrice: 730, IdlePercent: f64(0.05), CPURequested: f64(0.95), MemRequested: f64(0.95)},
+			{Name: "unpriced", InstanceType: "m5.xlarge"},
+		},
+	}
+
+	rs := calculateNodeRightSizingSavings(report)
+	if !rs.Applicable || rs.MonthlySavings != 365 {
+		t.Errorf("right-sizing = %+v, want the ok1 opportunity at 365", rs)
+	}
+	// Unknown utilization is not low utilization: the node must not be named.
+	if slices.Contains(rs.AffectedNodes, "unpriced") {
+		t.Errorf("AffectedNodes = %v, want the unpriced node excluded", rs.AffectedNodes)
+	}
+	if !slices.Contains(rs.AffectedNodes, "ok1") {
+		t.Errorf("AffectedNodes = %v, want the measured low-utilization node kept", rs.AffectedNodes)
+	}
+	c := calculateConsolidationSavings(report)
+	if strings.Contains(c.Reason, "unavailable") {
+		t.Errorf("consolidation = %+v, want the ordinary verdict, not an availability refusal", c)
+	}
+}
+
+// A priced node with no pods has a measured utilization of zero, which is a
+// real right-sizing candidate. Unknown utilization is not the same figure.
+func TestMeasuredZeroUtilizationStillQualifies(t *testing.T) {
+	report := &analyzer.CostReport{
+		MonthlyCost: 1460, TotalIdleCost: f64(1000),
+		Nodes: []analyzer.NodeCost{
+			{Name: "empty", MonthlyPrice: 730, IdlePercent: f64(1.0), CPURequested: f64(0), MemRequested: f64(0)},
+			{Name: "unpriced", InstanceType: "m5.xlarge"},
+		},
+	}
+
+	rs := calculateNodeRightSizingSavings(report)
+	if !rs.Applicable || rs.MonthlySavings != 365 {
+		t.Errorf("right-sizing = %+v, want the empty node priced at 365", rs)
+	}
+	if !slices.Contains(rs.AffectedNodes, "empty") {
+		t.Errorf("AffectedNodes = %v, want the measured-zero node kept", rs.AffectedNodes)
+	}
+	if slices.Contains(rs.AffectedNodes, "unpriced") {
+		t.Errorf("AffectedNodes = %v, want the unmeasured node excluded", rs.AffectedNodes)
 	}
 }

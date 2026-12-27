@@ -9,16 +9,18 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/output"
 )
 
+func f64(v float64) *float64 { return &v }
+
 func TestFormatCostReport(t *testing.T) {
 	report := &analyzer.CostReport{
 		TotalNodes:    2,
 		TotalPods:     10,
 		HourlyCost:    0.50,
 		MonthlyCost:   365.00,
-		TotalIdleCost: 100.00,
+		TotalIdleCost: f64(100.00),
 		Nodes: []analyzer.NodeCost{
-			{Name: "node-1", InstanceType: "t3.medium", IsSpot: true, IdlePercent: 0.25, IdleCostMonthly: 25, MonthlyPrice: 100},
-			{Name: "node-2", InstanceType: "t3.large", IsSpot: false, IdlePercent: 0.70, IdleCostMonthly: 140, MonthlyPrice: 200},
+			{Name: "node-1", InstanceType: "t3.medium", IsSpot: true, IdlePercent: f64(0.25), IdleCostMonthly: f64(25), MonthlyPrice: 100},
+			{Name: "node-2", InstanceType: "t3.large", IsSpot: false, IdlePercent: f64(0.70), IdleCostMonthly: f64(140), MonthlyPrice: 200},
 		},
 	}
 
@@ -38,8 +40,8 @@ func TestFormatCostReportWithWaste(t *testing.T) {
 		TotalPods:     5,
 		HourlyCost:    0.10,
 		MonthlyCost:   73.00,
-		TotalIdleCost: 50.00,
-		WasteAnalysis: analyzer.WasteAnalysis{
+		TotalIdleCost: f64(50.00),
+		WasteAnalysis: &analyzer.WasteAnalysis{
 			PotentialSavings: 50.0,
 			UnderutilizedNodes: []analyzer.UnderutilizedNode{
 				{Name: "idle-node", IdlePercent: 0.95, Recommendation: "remove"},
@@ -65,8 +67,8 @@ func TestFormatCostReportWithWaste_SuppressedForAI(t *testing.T) {
 		TotalNodes:    1,
 		TotalPods:     5,
 		MonthlyCost:   73.00,
-		TotalIdleCost: 50.00,
-		WasteAnalysis: analyzer.WasteAnalysis{
+		TotalIdleCost: f64(50.00),
+		WasteAnalysis: &analyzer.WasteAnalysis{
 			PotentialSavings: 50.0,
 		},
 	}
@@ -321,7 +323,7 @@ func TestFormatCostReport_ManyNodes(t *testing.T) {
 			Name:         strings.Repeat("x", 35),
 			InstanceType: "m5.2xlarge",
 			MonthlyPrice: 100,
-			IdlePercent:  0.30,
+			IdlePercent:  f64(0.30),
 		}
 	}
 	report := &analyzer.CostReport{

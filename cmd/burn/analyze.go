@@ -260,9 +260,13 @@ func outputTable(report *analyzer.CostReport) {
 	}
 
 	// Cluster-wide view
+	idleCost := 0.0
+	if report.TotalIdleCost != nil {
+		idleCost = *report.TotalIdleCost
+	}
 	idlePercent := 0.0
 	if report.MonthlyCost > 0 {
-		idlePercent = (report.TotalIdleCost / report.MonthlyCost) * 100
+		idlePercent = (idleCost / report.MonthlyCost) * 100
 	}
 
 	fmt.Println()
@@ -272,7 +276,7 @@ func outputTable(report *analyzer.CostReport) {
 	}
 	fmt.Println(header)
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-	fmt.Printf("Monthly: $%.2f | Idle: $%.2f (%.0f%%)\n", report.MonthlyCost, report.TotalIdleCost, idlePercent)
+	fmt.Printf("Monthly: $%.2f | Idle: $%.2f (%.0f%%)\n", report.MonthlyCost, idleCost, idlePercent)
 	fmt.Printf("Nodes: %d | Pods: %d\n", report.TotalNodes, report.TotalPods)
 
 	fmt.Println("\nNODES")
@@ -285,13 +289,17 @@ func outputTable(report *analyzer.CostReport) {
 		if n.IsSpot {
 			spot = "yes"
 		}
+		nodeIdle := 0.0
+		if n.IdlePercent != nil {
+			nodeIdle = *n.IdlePercent
+		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t$%.2f\t%.0f%%\n",
-			ofmt.Truncate(n.Name, 40), n.InstanceType, spot, n.MonthlyPrice, n.IdlePercent*100)
+			ofmt.Truncate(n.Name, 40), n.InstanceType, spot, n.MonthlyPrice, nodeIdle*100)
 	}
 	w.Flush()
 
 	if len(report.Namespaces) > 0 {
-		outputNamespaceSummary(report.Namespaces, hasPrometheus, report.MonthlyCost, report.TotalIdleCost)
+		outputNamespaceSummary(report.Namespaces, hasPrometheus, report.MonthlyCost, idleCost)
 	}
 
 	if len(report.PVCosts) > 0 {

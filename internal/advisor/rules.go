@@ -73,7 +73,24 @@ func calculateSpotSavings(report *analyzer.CostReport) *SavingsOpportunity {
 	}
 }
 
+// optional reads a figure the analyzer leaves unset for a node it could not
+// price, which the node heuristics have always counted as zero.
+func optional(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	if report.TotalIdleCost == nil {
+		return &SavingsOpportunity{
+			Type:       "node_consolidation",
+			Applicable: false,
+			Reason:     "Node idle is unavailable for a namespaced analysis",
+		}
+	}
+
 	if len(report.Nodes) < 2 {
 		return &SavingsOpportunity{
 			Type:       "node_consolidation",
@@ -87,8 +104,8 @@ func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportun
 
 	for i := range report.Nodes {
 		node := &report.Nodes[i]
-		if node.IdlePercent > highestIdle {
-			highestIdle = node.IdlePercent
+		if optional(node.IdlePercent) > highestIdle {
+			highestIdle = optional(node.IdlePercent)
 			mostIdleNode = node
 		}
 	}
@@ -102,13 +119,13 @@ func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportun
 	}
 
 	// Check if remaining nodes can absorb the workload
-	removedUsed := 1.0 - mostIdleNode.IdlePercent
+	removedUsed := 1.0 - optional(mostIdleNode.IdlePercent)
 	var remainingIdle float64
 	for _, node := range report.Nodes {
 		if node.Name == mostIdleNode.Name {
 			continue
 		}
-		remainingIdle += node.IdlePercent
+		remainingIdle += optional(node.IdlePercent)
 	}
 	remainingCount := float64(len(report.Nodes) - 1)
 	avgRemainingIdle := remainingIdle / remainingCount
@@ -209,11 +226,23 @@ func calculatePodRightSizingSavings(report *analyzer.CostReport) *SavingsOpportu
 }
 
 func calculateNodeRightSizingSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	if report.TotalIdleCost == nil {
+		return &SavingsOpportunity{
+			Type:       "right_sizing",
+			Applicable: false,
+			Reason:     "Node utilization is unavailable for a namespaced analysis",
+		}
+	}
+
 	var lowUtilNodes []string
 	var totalSavings float64
 
 	for _, node := range report.Nodes {
-		if node.CPURequested < 0.40 && node.MemRequested < 0.40 {
+		// Unknown utilization is not low utilization.
+		if node.CPURequested == nil || node.MemRequested == nil {
+			continue
+		}
+		if *node.CPURequested < 0.40 && *node.MemRequested < 0.40 {
 			lowUtilNodes = append(lowUtilNodes, node.Name)
 			totalSavings += node.MonthlyPrice * 0.50
 		}

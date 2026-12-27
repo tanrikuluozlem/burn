@@ -204,9 +204,17 @@ func toMCPNamespaces(namespaces []analyzer.NamespaceCost) []mcpNamespace {
 }
 
 func analyzeResult(report *analyzer.CostReport) (*mcp.CallToolResult, any, error) {
+	// This tool always analyses the whole cluster, so both are established.
+	idleCost, waste := 0.0, analyzer.WasteAnalysis{}
+	if report.TotalIdleCost != nil {
+		idleCost = *report.TotalIdleCost
+	}
+	if report.WasteAnalysis != nil {
+		waste = *report.WasteAnalysis
+	}
 	idlePercent := 0.0
 	if report.MonthlyCost > 0 {
-		idlePercent = report.TotalIdleCost / report.MonthlyCost * 100
+		idlePercent = idleCost / report.MonthlyCost * 100
 	}
 
 	result := struct {
@@ -230,7 +238,7 @@ func analyzeResult(report *analyzer.CostReport) (*mcp.CallToolResult, any, error
 		TotalNodes:       report.TotalNodes,
 		TotalPods:        report.TotalPods,
 		MonthlyCost:      report.MonthlyCost,
-		TotalIdleCost:    report.TotalIdleCost,
+		TotalIdleCost:    idleCost,
 		IdlePercent:      idlePercent,
 		IdleNote:         idleNote,
 		TotalMonthlyCost: report.TotalMonthlyCost,
@@ -242,7 +250,7 @@ func analyzeResult(report *analyzer.CostReport) (*mcp.CallToolResult, any, error
 		LBCosts:          report.LBCosts,
 		TotalPVCost:      report.TotalPVCost,
 		TotalLBCost:      report.TotalLBCost,
-		WasteAnalysis:    report.WasteAnalysis,
+		WasteAnalysis:    waste,
 	}
 
 	data, err := json.Marshal(result)

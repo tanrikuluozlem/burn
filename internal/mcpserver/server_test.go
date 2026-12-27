@@ -11,6 +11,8 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/billing"
 )
 
+func f64(v float64) *float64 { return &v }
+
 func TestServerInstructions(t *testing.T) {
 	if ServerInstructions == "" {
 		t.Fatal("ServerInstructions must be non-empty")
@@ -187,10 +189,10 @@ func TestAnalyzeResultIdleNote(t *testing.T) {
 		TotalNodes:    2,
 		TotalPods:     5,
 		MonthlyCost:   300,
-		TotalIdleCost: 111,
+		TotalIdleCost: f64(111),
 		Nodes: []analyzer.NodeCost{
-			{Name: "node-1", MonthlyPrice: 150, IdlePercent: 0.37, IdleCostMonthly: 55.5},
-			{Name: "node-2", MonthlyPrice: 150, IdlePercent: 0.37, IdleCostMonthly: 55.5},
+			{Name: "node-1", MonthlyPrice: 150, IdlePercent: f64(0.37), IdleCostMonthly: f64(55.5)},
+			{Name: "node-2", MonthlyPrice: 150, IdlePercent: f64(0.37), IdleCostMonthly: f64(55.5)},
 		},
 	}
 

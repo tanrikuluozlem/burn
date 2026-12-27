@@ -73,17 +73,17 @@ func TestSumPodCPU(t *testing.T) {
 
 func TestRecommendationFor(t *testing.T) {
 	nc := NodeCost{PodCount: 0}
-	if recommendationFor(nc) != "Node has no pods - consider removing or cordoning" {
+	if recommendationFor(nc, 0) != "Node has no pods - consider removing or cordoning" {
 		t.Error("wrong recommendation for empty node")
 	}
 
-	nc = NodeCost{PodCount: 1, IdlePercent: 0.95}
-	if recommendationFor(nc) != "Very high idle (>90%) - consider smaller instance type" {
+	nc = NodeCost{PodCount: 1}
+	if recommendationFor(nc, 0.95) != "Very high idle (>90%) - consider smaller instance type" {
 		t.Error("wrong recommendation for very high idle")
 	}
 
-	nc = NodeCost{PodCount: 1, IdlePercent: 0.75, IsSpot: false}
-	if recommendationFor(nc) != "High idle on on-demand - consider spot instances" {
+	nc = NodeCost{PodCount: 1, IsSpot: false}
+	if recommendationFor(nc, 0.75) != "High idle on on-demand - consider spot instances" {
 		t.Error("wrong recommendation for high idle on-demand")
 	}
 }
@@ -156,11 +156,11 @@ func TestAnalyzeWithPrometheus(t *testing.T) {
 	node := report.Nodes[0]
 
 	// Pod uses 50% CPU and 50% RAM → 50% idle
-	if !floatEquals(node.IdlePercent, 0.5) {
-		t.Errorf("IdlePercent = %v, expected ~0.5", node.IdlePercent)
+	if !floatEquals(*node.IdlePercent, 0.5) {
+		t.Errorf("IdlePercent = %v, expected ~0.5", *node.IdlePercent)
 	}
-	if !floatEquals(node.IdleCostHourly, 0.05) {
-		t.Errorf("IdleCostHourly = %v, expected ~0.05", node.IdleCostHourly)
+	if !floatEquals(*node.IdleCostHourly, 0.05) {
+		t.Errorf("IdleCostHourly = %v, expected ~0.05", *node.IdleCostHourly)
 	}
 }
 
@@ -192,22 +192,22 @@ func TestAnalyzeIdleCost(t *testing.T) {
 
 	// Check requests
 	expectedCPURequested := 0.25 // 500/2000
-	if node.CPURequested != expectedCPURequested {
-		t.Errorf("CPURequested = %v, expected %v", node.CPURequested, expectedCPURequested)
+	if *node.CPURequested != expectedCPURequested {
+		t.Errorf("CPURequested = %v, expected %v", *node.CPURequested, expectedCPURequested)
 	}
 
 	expectedMemRequested := 0.25 // 2GB/8GB
-	if node.MemRequested != expectedMemRequested {
-		t.Errorf("MemRequested = %v, expected %v", node.MemRequested, expectedMemRequested)
+	if *node.MemRequested != expectedMemRequested {
+		t.Errorf("MemRequested = %v, expected %v", *node.MemRequested, expectedMemRequested)
 	}
 
 	// Pod requests 25% of each resource → 75% idle
-	if !floatEquals(node.IdlePercent, 0.75) {
-		t.Errorf("IdlePercent = %v, expected ~0.75", node.IdlePercent)
+	if !floatEquals(*node.IdlePercent, 0.75) {
+		t.Errorf("IdlePercent = %v, expected ~0.75", *node.IdlePercent)
 	}
 
-	if !floatEquals(node.IdleCostHourly, 0.075) {
-		t.Errorf("IdleCostHourly = %v, expected ~0.075", node.IdleCostHourly)
+	if !floatEquals(*node.IdleCostHourly, 0.075) {
+		t.Errorf("IdleCostHourly = %v, expected ~0.075", *node.IdleCostHourly)
 	}
 }
 
@@ -315,13 +315,13 @@ func TestAnalyzeWithoutPrometheus(t *testing.T) {
 	}
 
 	// Requests should still be populated
-	if report.Nodes[0].CPURequested != 0.5 { // 1000/2000
-		t.Errorf("CPURequested = %v, expected 0.5", report.Nodes[0].CPURequested)
+	if *report.Nodes[0].CPURequested != 0.5 { // 1000/2000
+		t.Errorf("CPURequested = %v, expected 0.5", *report.Nodes[0].CPURequested)
 	}
 
 	// Pod requests 50% of each resource → 50% idle
-	if !floatEquals(report.Nodes[0].IdlePercent, 0.5) {
-		t.Errorf("IdlePercent = %v, expected ~0.5", report.Nodes[0].IdlePercent)
+	if !floatEquals(*report.Nodes[0].IdlePercent, 0.5) {
+		t.Errorf("IdlePercent = %v, expected ~0.5", *report.Nodes[0].IdlePercent)
 	}
 }
 
@@ -486,9 +486,9 @@ func TestPerResourceIdle(t *testing.T) {
 	}
 
 	// Total idle = CPUIdleCost + RAMIdleCost
-	if !floatEquals(node.IdleCostMonthly, node.CPUIdleCost+node.RAMIdleCost) {
+	if !floatEquals(*node.IdleCostMonthly, node.CPUIdleCost+node.RAMIdleCost) {
 		t.Errorf("IdleCostMonthly (%v) != CPUIdleCost+RAMIdleCost (%v)",
-			node.IdleCostMonthly, node.CPUIdleCost+node.RAMIdleCost)
+			*node.IdleCostMonthly, node.CPUIdleCost+node.RAMIdleCost)
 	}
 }
 

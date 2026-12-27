@@ -160,6 +160,10 @@ func (d Discovery) LoadBalancersEstablished() bool {
 // read cannot show a billed resource has no owner: the owner may be elsewhere.
 func (d Discovery) clusterWide() bool { return d.Namespace == "" }
 
+// IdleEstablished reports whether node idle is derivable. Idle is node capacity
+// less the pods placed on it, so a namespaced read cannot establish it.
+func (d Discovery) IdleEstablished() bool { return d.clusterWide() }
+
 // DisksEstablished reports whether every disk was seen. Claims come from the
 // PVC listing and the volume id they match on from the PV listing.
 func (d Discovery) DisksEstablished() bool {

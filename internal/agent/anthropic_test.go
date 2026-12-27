@@ -348,6 +348,66 @@ func TestCompleteSendsThePrerequisiteContract(t *testing.T) {
 	}
 }
 
+// The validator picks the savings field from the resources proposed, so the
+// schema must name all three or the model has to guess.
+func TestCompleteSendsTheSavingsPathContract(t *testing.T) {
+	m, sent, _ := modelServer(t, http.StatusOK, textReply("ok"))
+	if _, err := m.Complete(context.Background(), Request{
+		Messages:        []Message{userMessage(textBlock("hi"))},
+		Tools:           toolSpecs(),
+		MaxOutputTokens: 100,
+	}); err != nil {
+		t.Fatalf("Complete error = %v", err)
+	}
+
+	var checked bool
+	for _, raw := range sent.Tools {
+		var tool struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Properties map[string]struct {
+						Description string `json:"description"`
+					} `json:"properties"`
+				} `json:"properties"`
+			} `json:"input_schema"`
+		}
+		if err := json.Unmarshal(raw, &tool); err != nil {
+			t.Fatalf("tool is not JSON: %v", err)
+		}
+		if tool.Name != toolSubmitPlan {
+			continue
+		}
+		checked = true
+
+		described := tool.InputSchema.Properties["plan"].Properties["expected_savings"].Description
+		for _, c := range []struct{ path, wants, rejects string }{
+			{pathCPUSavings, "cpu_millicores", "memory_bytes"},
+			{pathMemSavings, "memory_bytes", "cpu_millicores"},
+			{pathAllocationSavings, "cpu_millicores and memory_bytes", ""},
+		} {
+			i := strings.Index(described, c.path)
+			if i < 0 {
+				t.Errorf("description %q does not name %q", described, c.path)
+				continue
+			}
+			clause := described[i+len(c.path):]
+			if end := strings.IndexAny(clause, ",."); end >= 0 {
+				clause = clause[:end]
+			}
+			if !strings.Contains(clause, c.wants) {
+				t.Errorf("%s is not tied to %s: %q", c.path, c.wants, clause)
+			}
+			if c.rejects != "" && strings.Contains(clause, c.rejects) {
+				t.Errorf("%s is wrongly tied to %s: %q", c.path, c.rejects, clause)
+			}
+		}
+	}
+	if !checked {
+		t.Fatal("submit_plan was not sent")
+	}
+}
+
 func TestCompleteReturnsToolCallsWithProviderIdentity(t *testing.T) {
 	reply := `{"id":"msg_2","type":"message","role":"assistant","model":"m","content":[
 		{"type":"text","text":"looking"},

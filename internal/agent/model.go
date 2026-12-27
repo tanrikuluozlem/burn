@@ -395,7 +395,10 @@ func planProperty() Property {
 			"current":  resourcesProperty("Requests the workload has now."),
 			"proposed": resourcesProperty("Requests the plan proposes."),
 			"expected_savings": valueProperty(
-				"Monthly saving, citing the evidence field that prices exactly the resources proposed."),
+				"Monthly saving, citing the evidence field that prices exactly the resources proposed: " +
+					pathCPUSavings + " when proposed sets only cpu_millicores, " +
+					pathMemSavings + " when it sets only memory_bytes, " +
+					pathAllocationSavings + " when it sets both cpu_millicores and memory_bytes."),
 			"confidence": {
 				Type:        "string",
 				Description: "Confidence in the plan.",

@@ -40,8 +40,8 @@ func newScriptedAPI(t *testing.T, reply func(turn int, body map[string]any) stri
 		api.bodies = append(api.bodies, body)
 		api.mu.Unlock()
 
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, api.reply(turn, body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		streamMessage(w, api.reply(turn, body))
 	}))
 	t.Cleanup(srv.Close)
 	return api, NewAnthropicModel("test-key", loopbackOnly(t), option.WithBaseURL(srv.URL))
@@ -211,6 +211,35 @@ func TestEndToEndRejectsAFinanciallyInvalidPlan(t *testing.T) {
 	}
 	if res.Plan != nil {
 		t.Errorf("a rejected plan was returned: %+v", res.Plan)
+	}
+}
+
+// Usage now arrives as accumulated stream events rather than one response body,
+// so the per-turn figures must still sum across the run.
+func TestEndToEndAccountsTokensAcrossStreamedTurns(t *testing.T) {
+	rec, _ := evidenceAndPlan(t)
+	tools := &fakeTools{analyze: returning(rec)}
+	api, model := newScriptedAPI(t, func(turn int, body map[string]any) string {
+		if turn == 0 {
+			return apiToolUse("toolu_analyze", toolAnalyze, `{"period":"7d"}`)
+		}
+		return apiToolUse("toolu_decline", toolDecline, `{"reason":"the evidence does not support a change"}`)
+	})
+
+	res, err := NewRunner(model, tools, integrationBudget()).Run(context.Background(), "reduce cost")
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	turns := api.count()
+	if turns < 2 {
+		t.Fatalf("%d model calls, want the run to span several turns", turns)
+	}
+	// apiToolUse reports 12 input and 5 output tokens per turn.
+	if want := turns * 12; res.Spent.InputTokens != want {
+		t.Errorf("input tokens = %d, want %d across %d turns", res.Spent.InputTokens, want, turns)
+	}
+	if want := turns * 5; res.Spent.OutputTokens != want {
+		t.Errorf("output tokens = %d, want %d across %d turns", res.Spent.OutputTokens, want, turns)
 	}
 }
 

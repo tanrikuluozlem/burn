@@ -22,6 +22,7 @@ import (
 type capture struct {
 	Model     string            `json:"model"`
 	MaxTokens int64             `json:"max_tokens"`
+	Stream    bool              `json:"stream"`
 	System    []map[string]any  `json:"system"`
 	Tools     []json.RawMessage `json:"tools"`
 	Messages  []struct {
@@ -55,12 +56,71 @@ func modelServer(t *testing.T, status int, reply string) (*AnthropicModel, *capt
 			fmt.Fprint(w, `{"type":"error","error":{"type":"api_error","message":"synthetic"}}`)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, reply)
+		w.Header().Set("Content-Type", "text/event-stream")
+		streamMessage(w, reply)
 	}))
 	t.Cleanup(srv.Close)
 	m := NewAnthropicModel("test-key", loopbackOnly(t), option.WithBaseURL(srv.URL))
 	return m, &sent, &calls
+}
+
+func sseEvent(w io.Writer, name, data string) {
+	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
+}
+
+// streamMessage replays a whole Message as the events the API streams, so a
+// fake still describes its reply once.
+func streamMessage(w io.Writer, reply string) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(reply), &top); err != nil {
+		// A malformed reply travels verbatim so the adapter still meets a decode failure.
+		sseEvent(w, "message_start", fmt.Sprintf(`{"type":"message_start","message":%s}`, reply))
+		return
+	}
+
+	var blocks []json.RawMessage
+	_ = json.Unmarshal(top["content"], &blocks)
+	head := make(map[string]json.RawMessage, len(top))
+	for k, v := range top {
+		head[k] = v
+	}
+	head["content"] = json.RawMessage("[]")
+	start, _ := json.Marshal(head)
+	sseEvent(w, "message_start", fmt.Sprintf(`{"type":"message_start","message":%s}`, start))
+
+	for i, b := range blocks {
+		sseEvent(w, "content_block_start", fmt.Sprintf(
+			`{"type":"content_block_start","index":%d,"content_block":%s}`, i, b))
+		sseEvent(w, "content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i))
+	}
+
+	stop := json.RawMessage("null")
+	if raw, ok := top["stop_reason"]; ok {
+		stop = raw
+	}
+	out := json.RawMessage("0")
+	var usage struct {
+		OutputTokens json.RawMessage `json:"output_tokens"`
+	}
+	if err := json.Unmarshal(top["usage"], &usage); err == nil && usage.OutputTokens != nil {
+		out = usage.OutputTokens
+	}
+	sseEvent(w, "message_delta", fmt.Sprintf(
+		`{"type":"message_delta","delta":{"stop_reason":%s,"stop_sequence":null},"usage":{"output_tokens":%s}}`,
+		stop, out))
+	sseEvent(w, "message_stop", `{"type":"message_stop"}`)
+}
+
+// eventServer answers with a verbatim event sequence, for streams a whole
+// Message cannot describe.
+func eventServer(t *testing.T, events string) *AnthropicModel {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, events)
+	}))
+	t.Cleanup(srv.Close)
+	return NewAnthropicModel("test-key", loopbackOnly(t), option.WithBaseURL(srv.URL))
 }
 
 func textReply(text string) string {
@@ -432,6 +492,133 @@ func TestCompleteRejectsMalformedAndTruncatedResponses(t *testing.T) {
 		}); err == nil {
 			t.Errorf("%s response was accepted", name)
 		}
+	}
+}
+
+func sse(pairs ...string) string {
+	var b strings.Builder
+	for i := 0; i < len(pairs); i += 2 {
+		sseEvent(&b, pairs[i], pairs[i+1])
+	}
+	return b.String()
+}
+
+const streamOpen = `{"type":"message_start","message":{"id":"m","type":"message","role":"assistant",` +
+	`"model":"m","content":[],"stop_reason":null,"stop_sequence":null,` +
+	`"usage":{"input_tokens":4,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}`
+
+// max_tokens carries the whole remaining output budget, which only a streamed
+// request accepts.
+func TestCompleteSendsTheWholeRemainingOutputBudget(t *testing.T) {
+	m, sent, _ := modelServer(t, http.StatusOK, textReply("ok"))
+
+	budget := DefaultBudget().OutputTokens
+	if _, err := m.Complete(context.Background(), Request{
+		Messages: []Message{userMessage(textBlock("hi"))}, MaxOutputTokens: budget,
+	}); err != nil {
+		t.Fatalf("Complete error = %v", err)
+	}
+	if sent.MaxTokens != int64(budget) {
+		t.Errorf("max_tokens = %d, want the whole remaining budget %d", sent.MaxTokens, budget)
+	}
+	if !sent.Stream {
+		t.Error("stream = false, want the request streamed")
+	}
+}
+
+func TestCompleteAssemblesDeltaStreamedContent(t *testing.T) {
+	m := eventServer(t, sse(
+		"message_start", streamOpen,
+		"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"look"}}`,
+		"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ing"}}`,
+		"content_block_stop", `{"type":"content_block_stop","index":0}`,
+		"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"analyze","input":{}}}`,
+		"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"period\":"}}`,
+		"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"30d\"}"}}`,
+		"content_block_stop", `{"type":"content_block_stop","index":1}`,
+		"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}`,
+		"message_stop", `{"type":"message_stop"}`,
+	))
+
+	resp, err := m.Complete(context.Background(), Request{
+		Messages: []Message{userMessage(textBlock("hi"))}, MaxOutputTokens: 100,
+	})
+	if err != nil {
+		t.Fatalf("Complete error = %v", err)
+	}
+	if got := resp.Assistant.Blocks[0].Text; got != "looking" {
+		t.Errorf("text = %q, want the deltas joined", got)
+	}
+	calls := resp.Assistant.calls()
+	if len(calls) != 1 {
+		t.Fatalf("%d calls, want 1", len(calls))
+	}
+	if calls[0].ID != "toolu_1" || calls[0].Name != toolAnalyze {
+		t.Errorf("call identity = %q/%q", calls[0].ID, calls[0].Name)
+	}
+	if string(calls[0].Args) != `{"period":"30d"}` {
+		t.Errorf("arguments = %s, want the partial JSON joined", calls[0].Args)
+	}
+	if !replayable(calls[0].Args) {
+		t.Errorf("arguments are not replayable: %s", calls[0].Args)
+	}
+	if resp.StopReason != StopToolUse {
+		t.Errorf("stop reason = %q, want %q", resp.StopReason, StopToolUse)
+	}
+	if resp.Usage.InputTokens != 4 || resp.Usage.OutputTokens != 9 {
+		t.Errorf("usage = %+v, want the streamed totals", resp.Usage)
+	}
+}
+
+func TestCompleteRejectsAStreamThatNeverEnds(t *testing.T) {
+	toolOpen := `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"analyze","input":{}}}`
+	partial := `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"period\":"}}`
+
+	streams := map[string]string{
+		"no events":           "",
+		"opened only":         sse("message_start", streamOpen),
+		"tool arguments cut":  sse("message_start", streamOpen, "content_block_start", toolOpen, "content_block_delta", partial),
+		"no message_stop":     sse("message_start", streamOpen, "content_block_start", toolOpen, "content_block_stop", `{"type":"content_block_stop","index":0}`, "message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}`),
+		"error mid stream":    sse("message_start", streamOpen, "error", `{"type":"error","error":{"type":"overloaded_error","message":"synthetic"}}`),
+		"block index skipped": sse("message_start", streamOpen, "content_block_start", `{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"x"}}`),
+	}
+
+	for name, events := range streams {
+		t.Run(name, func(t *testing.T) {
+			m := eventServer(t, events)
+			resp, err := m.Complete(context.Background(), Request{
+				Messages: []Message{userMessage(textBlock("hi"))}, MaxOutputTokens: 100,
+			})
+			if err == nil {
+				t.Fatal("an incomplete stream was accepted")
+			}
+			if len(resp.Assistant.Blocks) != 0 || len(resp.Assistant.calls()) != 0 {
+				t.Errorf("response carries %+v, want nothing for the loop to act on", resp.Assistant)
+			}
+		})
+	}
+}
+
+// An incomplete stream must not reach a tool or a plan.
+func TestRunnerExecutesNothingFromATruncatedStream(t *testing.T) {
+	m := eventServer(t, sse(
+		"message_start", streamOpen,
+		"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"analyze","input":{}}}`,
+		"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"period\":\"7d\"}"}}`,
+		"content_block_stop", `{"type":"content_block_stop","index":0}`,
+	))
+	tools := &fakeTools{}
+
+	res, err := NewRunner(m, tools, integrationBudget()).Run(context.Background(), "reduce cost")
+	if err == nil {
+		t.Fatal("the run accepted a truncated stream")
+	}
+	if tools.calls != 0 {
+		t.Errorf("%d tool calls ran, want none", tools.calls)
+	}
+	if res.Plan != nil || res.Termination == TerminatedPlan {
+		t.Errorf("termination = %q with plan %v, want neither", res.Termination, res.Plan)
 	}
 }
 

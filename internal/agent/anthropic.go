@@ -78,13 +78,30 @@ func (m *AnthropicModel) Complete(ctx context.Context, req Request) (Response, e
 		params.System = []anthropic.TextBlockParam{{Text: req.System}}
 	}
 
+	// Streaming keeps max_tokens at the whole remaining budget: the SDK refuses
+	// a non-streaming call implying more than ten minutes of generation.
 	// Retries are disabled so one Complete is one request: the step limit and
 	// the deadline each count it once.
-	msg, err := m.client.Messages.New(ctx, params, option.WithMaxRetries(0))
-	if err != nil {
+	stream := m.client.Messages.NewStreaming(ctx, params, option.WithMaxRetries(0))
+	defer stream.Close()
+
+	var msg anthropic.Message
+	var completed bool
+	for stream.Next() {
+		event := stream.Current()
+		if err := msg.Accumulate(event); err != nil {
+			return Response{}, err
+		}
+		completed = completed || event.Type == "message_stop"
+	}
+	if err := stream.Err(); err != nil {
 		return Response{}, err
 	}
-	return response(msg)
+	// A stream that ends early leaves blocks and tool arguments half written.
+	if !completed {
+		return Response{}, fmt.Errorf("provider ended the stream before the message completed")
+	}
+	return response(&msg)
 }
 
 func messageParams(history []Message) ([]anthropic.MessageParam, error) {

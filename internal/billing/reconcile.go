@@ -75,11 +75,12 @@ func (r *Reconciler) Reconcile(
 		nodeNames = append(nodeNames, n.Name)
 	}
 	diskCosts := AggregateCURByResource(diskItems)
-	matchedDisks, orphanedDisks := MatchDisksToPVCs(info.PVCs, pvEstimates, diskCosts, nodeNames, periodDays)
+	matchedDisks, orphanedDisks, unverifiedDisks := MatchDisksToPVCs(info.PVCs, pvEstimates, diskCosts, nodeNames,
+		periodDays, info.Discovery)
 
 	// Match LBs to services
 	lbCosts := AggregateCURByResource(lbItems)
-	matchedLBs, orphanedLBs := MatchLBsToServices(info.LoadBalancers, lbEstimates, lbCosts, periodDays)
+	matchedLBs, unmatchedLBs := MatchLBsToServices(info.LoadBalancers, lbEstimates, lbCosts, periodDays, info.Discovery)
 
 	// Public IPs
 	var publicIPs []PublicIPReconciliation
@@ -145,17 +146,11 @@ func (r *Reconciler) Reconcile(
 	nsReconciliations := reconcileNamespaces(report.Namespaces, totalEst, totalActual, splitCosts, periodDays)
 
 	coverageGaps := DetectCoverageGaps(nodes)
-	allLBs := append(matchedLBs, orphanedLBs...)
+	allLBs := append(matchedLBs, unmatchedLBs...)
 
 	// Infrastructure summary
 	var diskEstTotal, diskActTotal, lbEstTotal, lbActTotal, ipActTotal float64
-	for _, d := range matchedDisks {
-		diskEstTotal += d.EstimatedCost
-		diskActTotal += d.ActualCost
-	}
-	for _, d := range orphanedDisks {
-		diskActTotal += d.ActualCost
-	}
+	diskEstTotal, diskActTotal = diskTotals(matchedDisks, orphanedDisks, unverifiedDisks)
 	for _, l := range allLBs {
 		lbEstTotal += l.EstimatedCost
 		lbActTotal += l.ActualCost
@@ -223,6 +218,7 @@ func (r *Reconciler) Reconcile(
 		DataScannedBytes:   queryResult.ScannedBytes,
 		Disks:              matchedDisks,
 		OrphanedDisks:      orphanedDisks,
+		UnverifiedDisks:    unverifiedDisks,
 		LoadBalancers:      allLBs,
 		PublicIPs:          publicIPs,
 		CoverageGaps:       coverageGaps,

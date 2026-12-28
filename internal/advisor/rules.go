@@ -2,6 +2,7 @@ package advisor
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/tanrikuluozlem/burn/internal/analyzer"
 )
@@ -18,6 +19,17 @@ type SavingsOpportunity struct {
 	Applicable     bool
 	Reason         string
 	AffectedNodes  []string
+	Pods           []PodSaving
+}
+
+// PodSaving is one pod's right-sizing output; zero means no recommendation.
+type PodSaving struct {
+	Namespace                string
+	Name                     string
+	RecommendedCPUMillicores float64
+	RecommendedMemBytes      float64
+	CPUSavings               float64
+	MemSavings               float64
 }
 
 type SavingsConfig struct{}
@@ -36,23 +48,50 @@ func CalculateSavings(report *analyzer.CostReport, cfg SavingsConfig) *Potential
 }
 
 func calculateSpotSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	// SpotSavings already excludes costs the analyzer could not establish;
+	// nothing here recomputes it from the workloads.
 	if report.SpotSavings <= 0 {
+		reason := "No spot-ready workloads with pricing data"
+		if report.SpotSavingsPartial {
+			reason = "Spot opportunity could not be established from the available evidence"
+		}
 		return &SavingsOpportunity{
 			Type:       "spot_conversion",
 			Applicable: false,
-			Reason:     "No spot-ready workloads with pricing data",
+			Reason:     reason,
 		}
 	}
 
+	reason := "Move spot-ready workloads to Spot instances"
+	if report.SpotSavingsPartial {
+		reason += " (partial: workloads with unestablished evidence are not counted)"
+	}
 	return &SavingsOpportunity{
 		Type:           "spot_conversion",
 		MonthlySavings: report.SpotSavings,
 		Applicable:     true,
-		Reason:         "Move spot-ready workloads to Spot instances",
+		Reason:         reason,
 	}
 }
 
+// optional reads a figure the analyzer leaves unset for a node it could not
+// price, which the node heuristics have always counted as zero.
+func optional(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	if report.TotalIdleCost == nil {
+		return &SavingsOpportunity{
+			Type:       "node_consolidation",
+			Applicable: false,
+			Reason:     "Node idle is unavailable for a namespaced analysis",
+		}
+	}
+
 	if len(report.Nodes) < 2 {
 		return &SavingsOpportunity{
 			Type:       "node_consolidation",
@@ -66,8 +105,8 @@ func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportun
 
 	for i := range report.Nodes {
 		node := &report.Nodes[i]
-		if node.IdlePercent > highestIdle {
-			highestIdle = node.IdlePercent
+		if optional(node.IdlePercent) > highestIdle {
+			highestIdle = optional(node.IdlePercent)
 			mostIdleNode = node
 		}
 	}
@@ -81,13 +120,13 @@ func calculateConsolidationSavings(report *analyzer.CostReport) *SavingsOpportun
 	}
 
 	// Check if remaining nodes can absorb the workload
-	removedUsed := 1.0 - mostIdleNode.IdlePercent
+	removedUsed := 1.0 - optional(mostIdleNode.IdlePercent)
 	var remainingIdle float64
 	for _, node := range report.Nodes {
 		if node.Name == mostIdleNode.Name {
 			continue
 		}
-		remainingIdle += node.IdlePercent
+		remainingIdle += optional(node.IdlePercent)
 	}
 	remainingCount := float64(len(report.Nodes) - 1)
 	avgRemainingIdle := remainingIdle / remainingCount
@@ -124,6 +163,7 @@ func calculateRightSizingSavings(report *analyzer.CostReport) *SavingsOpportunit
 func calculatePodRightSizingSavings(report *analyzer.CostReport) *SavingsOpportunity {
 	var totalSavings float64
 	var affectedPods []string
+	var podDetail []PodSaving
 
 	for _, pod := range report.AllPods {
 		if pod.CPURequest == 0 && pod.MemRequest == 0 {
@@ -131,22 +171,27 @@ func calculatePodRightSizingSavings(report *analyzer.CostReport) *SavingsOpportu
 		}
 
 		var cpuSavings, ramSavings float64
+		var recommendedCPU, recommendedMem float64
 
 		// CPU: recommend only when P95 was measured and is positive
 		if pod.CPUP95Available && pod.CPUP95Usage > 0 &&
 			pod.CPUEfficiency > 0 && pod.CPUEfficiency < 0.50 && pod.CPUCost > 0 {
-			recommended := pod.CPUP95Usage * 1.5 * 1000 // p95 * 1.5 in millicores
+			// p95 plus 50% headroom, rounded up to whole millicores: Kubernetes
+			// cannot express a finer request.
+			recommended := math.Ceil(pod.CPUP95Usage * 1500)
 			if recommended < float64(pod.CPURequest) {
 				cpuSavings = pod.CPUCost * (1.0 - recommended/float64(pod.CPURequest))
+				recommendedCPU = recommended
 			}
 		}
 
 		// Memory: recommend only when P95 was measured and is positive
 		if pod.MemP95Available && pod.MemoryP95Usage > 0 &&
 			pod.MemEfficiency > 0 && pod.MemEfficiency < 0.50 && pod.RAMCost > 0 {
-			recommended := float64(pod.MemoryP95Usage) * 1.5
+			recommended := math.Ceil(float64(pod.MemoryP95Usage) * 1.5)
 			if recommended < float64(pod.MemRequest) {
 				ramSavings = pod.RAMCost * (1.0 - recommended/float64(pod.MemRequest))
+				recommendedMem = recommended
 			}
 		}
 
@@ -154,6 +199,14 @@ func calculatePodRightSizingSavings(report *analyzer.CostReport) *SavingsOpportu
 		if podSavings > 1.0 { // ignore trivial savings < $1/mo
 			totalSavings += podSavings
 			affectedPods = append(affectedPods, pod.Namespace+"/"+pod.Name)
+			podDetail = append(podDetail, PodSaving{
+				Namespace:                pod.Namespace,
+				Name:                     pod.Name,
+				RecommendedCPUMillicores: recommendedCPU,
+				RecommendedMemBytes:      recommendedMem,
+				CPUSavings:               cpuSavings,
+				MemSavings:               ramSavings,
+			})
 		}
 	}
 
@@ -171,15 +224,28 @@ func calculatePodRightSizingSavings(report *analyzer.CostReport) *SavingsOpportu
 		Applicable:     true,
 		Reason:         fmt.Sprintf("Downsize %d over-provisioned pods (usage-based recommendations)", len(affectedPods)),
 		AffectedNodes:  affectedPods,
+		Pods:           podDetail,
 	}
 }
 
 func calculateNodeRightSizingSavings(report *analyzer.CostReport) *SavingsOpportunity {
+	if report.TotalIdleCost == nil {
+		return &SavingsOpportunity{
+			Type:       "right_sizing",
+			Applicable: false,
+			Reason:     "Node utilization is unavailable for a namespaced analysis",
+		}
+	}
+
 	var lowUtilNodes []string
 	var totalSavings float64
 
 	for _, node := range report.Nodes {
-		if node.CPURequested < 0.40 && node.MemRequested < 0.40 {
+		// Unknown utilization is not low utilization.
+		if node.CPURequested == nil || node.MemRequested == nil {
+			continue
+		}
+		if *node.CPURequested < 0.40 && *node.MemRequested < 0.40 {
 			lowUtilNodes = append(lowUtilNodes, node.Name)
 			totalSavings += node.MonthlyPrice * 0.50
 		}

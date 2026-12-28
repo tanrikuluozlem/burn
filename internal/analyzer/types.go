@@ -8,13 +8,13 @@ type CostReport struct {
 	TotalPods       int
 	SkippedNodes    int
 	HourlyCost      float64
-	MonthlyCost     float64 // compute only
-	TotalIdleCost   float64 // monthly idle cost
+	MonthlyCost     float64  // compute only
+	TotalIdleCost   *float64 // monthly idle cost; nil when the read was namespaced
 	Nodes           []NodeCost
 	InefficientPods []PodEfficiency
 	Namespaces      []NamespaceCost `json:"namespaces,omitempty"`
 	AllPods         []PodEfficiency `json:"-"`
-	WasteAnalysis   WasteAnalysis
+	WasteAnalysis   *WasteAnalysis
 	MetricsSource   string // "prometheus" or "requests"
 	Period          string `json:"period,omitempty"`
 
@@ -30,6 +30,8 @@ type CostReport struct {
 	// Spot readiness
 	SpotReadiness []SpotReadiness `json:"spot_readiness,omitempty"`
 	SpotSavings   float64         `json:"spot_savings,omitempty"`
+	// SpotSavingsPartial indicates an incomplete Spot savings estimate.
+	SpotSavingsPartial bool `json:"spot_savings_partial,omitempty"`
 }
 
 type NodeCost struct {
@@ -48,15 +50,15 @@ type NodeCost struct {
 	GPUCount       int64   `json:"gpu_count,omitempty"`
 
 	// Resource allocation (what pods requested as % of node capacity)
-	CPURequested float64
-	MemRequested float64
+	CPURequested *float64
+	MemRequested *float64
 
 	// Idle capacity cost (per-resource: CPU idle + RAM idle)
-	IdleCostHourly  float64
-	IdleCostMonthly float64
-	IdlePercent     float64 // percentage of node capacity that is idle
-	CPUIdleCost     float64 `json:"cpu_idle_cost,omitempty"` // monthly
-	RAMIdleCost     float64 `json:"ram_idle_cost,omitempty"` // monthly
+	IdleCostHourly  *float64
+	IdleCostMonthly *float64
+	IdlePercent     *float64 // percentage of node capacity that is idle
+	CPUIdleCost     float64  `json:"cpu_idle_cost,omitempty"` // monthly
+	RAMIdleCost     float64  `json:"ram_idle_cost,omitempty"` // monthly
 }
 
 type PodEfficiency struct {

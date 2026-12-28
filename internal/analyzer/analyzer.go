@@ -39,13 +39,18 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 		report.MetricsSource = "prometheus"
 	}
 
+	idleEstablished := info.Discovery.IdleEstablished()
+	if idleEstablished {
+		report.WasteAnalysis = &WasteAnalysis{}
+	}
+
 	var totalHourly float64
 	var totalIdleHourly float64
 	var skipped int
 	var allPods []PodEfficiency
 
 	for _, node := range info.Nodes {
-		nc, pods, err := a.calculateNodeCost(ctx, node, hasPrometheus)
+		nc, pods, err := a.calculateNodeCost(ctx, node, hasPrometheus, idleEstablished)
 		if err != nil {
 			slog.Warn("failed to calculate node cost",
 				"node", node.Name,
@@ -57,18 +62,22 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 		}
 
 		totalHourly += nc.HourlyPrice
-		totalIdleHourly += nc.IdleCostHourly
 		report.Nodes = append(report.Nodes, nc)
 		allPods = append(allPods, pods...)
 
-		if nc.IdlePercent >= highIdlePercent {
+		if nc.IdlePercent == nil {
+			continue
+		}
+		totalIdleHourly += *nc.IdleCostHourly
+
+		if *nc.IdlePercent >= highIdlePercent {
 			report.WasteAnalysis.UnderutilizedNodes = append(
 				report.WasteAnalysis.UnderutilizedNodes,
 				UnderutilizedNode{
 					Name:           nc.Name,
-					IdlePercent:    nc.IdlePercent,
-					IdleCost:       nc.IdleCostMonthly,
-					Recommendation: recommendationFor(nc),
+					IdlePercent:    *nc.IdlePercent,
+					IdleCost:       *nc.IdleCostMonthly,
+					Recommendation: recommendationFor(nc, *nc.IdlePercent),
 				},
 			)
 			if !nc.IsSpot {
@@ -77,13 +86,16 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 		}
 	}
 
-	if len(report.Nodes) < 2 {
+	if idleEstablished && len(report.Nodes) < 2 {
 		report.WasteAnalysis.PotentialSavings = 0
 	}
 
 	report.HourlyCost = totalHourly
 	report.MonthlyCost = totalHourly * hoursPerMonth
-	report.TotalIdleCost = totalIdleHourly * hoursPerMonth
+	if idleEstablished {
+		idle := totalIdleHourly * hoursPerMonth
+		report.TotalIdleCost = &idle
+	}
 	report.SkippedNodes = skipped
 	report.AllPods = allPods
 
@@ -118,11 +130,24 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 
 	if len(info.Workloads) > 0 && hasCloud {
 		assignWorkloadCosts(info.Workloads, allPods, report.Namespaces)
-		report.SpotReadiness = CheckSpotReadiness(info.Workloads)
+		// An incomplete ReplicaSet index can leave a Deployment's pod set
+		// short with nothing to show for it, so its cost is no better than
+		// the residual estimate.
+		ownersResolved := info.Discovery.ReplicaSets.Established()
+		if !ownersResolved {
+			for i := range info.Workloads {
+				if info.Workloads[i].Kind == "Deployment" {
+					info.Workloads[i].CostEstimated = true
+				}
+			}
+		}
+		report.SpotReadiness = CheckSpotReadiness(info.Workloads, info.Discovery.PDBs)
 
 		// assumes homogeneous cluster for spot discount lookup
+		var spotDiscount float64
 		if len(info.Nodes) > 0 {
 			sd := a.pricing.GetSpotDiscount(ctx, info.Nodes[0].InstanceType, info.Nodes[0].Region)
+			spotDiscount = sd.Discount
 			for i := range report.SpotReadiness {
 				if report.SpotReadiness[i].Status == "spot-ready" {
 					report.SpotReadiness[i].Discount = sd.Discount
@@ -132,12 +157,39 @@ func (a *Analyzer) Analyze(ctx context.Context, info *collector.ClusterInfo) (*C
 			}
 		}
 		report.SpotSavings = SpotSavings(report.SpotReadiness)
+		// The residual splits by replica count, so an ineligible workload's
+		// cost lands on eligible ones and overstates the opportunity. Only
+		// established costs may back the aggregate.
+		if !ownersResolved {
+			established := make([]SpotReadiness, 0, len(report.SpotReadiness))
+			for _, s := range report.SpotReadiness {
+				if !s.CostEstimated {
+					established = append(established, s)
+				}
+			}
+			report.SpotSavings = SpotSavings(established)
+			report.SpotSavingsPartial = true
+		}
+		// Mark savings as partial when disruption tolerance is unknown.
+		for _, s := range report.SpotReadiness {
+			if s.Status == "undetermined" {
+				report.SpotSavingsPartial = true
+				break
+			}
+		}
 
 		// apply real spot discount to waste analysis
-		if report.WasteAnalysis.PotentialSavings > 0 {
+		if report.WasteAnalysis != nil && report.WasteAnalysis.PotentialSavings > 0 {
 			for _, s := range report.SpotReadiness {
-				if s.Status == "spot-ready" && s.Discount > 0 {
-					report.WasteAnalysis.PotentialSavings *= s.Discount
+				d := s.Discount
+				// Preserve the legacy waste estimate when PDB discovery fails.
+				if s.Status == "undetermined" {
+					d = spotDiscount
+				} else if s.Status != "spot-ready" {
+					continue
+				}
+				if d > 0 {
+					report.WasteAnalysis.PotentialSavings *= d
 					break
 				}
 			}
@@ -174,7 +226,7 @@ func hasPrometheusMetrics(nodes []collector.NodeInfo) bool {
 	return false
 }
 
-func (a *Analyzer) calculateNodeCost(ctx context.Context, node collector.NodeInfo, hasPrometheus bool) (NodeCost, []PodEfficiency, error) {
+func (a *Analyzer) calculateNodeCost(ctx context.Context, node collector.NodeInfo, hasPrometheus, idleEstablished bool) (NodeCost, []PodEfficiency, error) {
 	if node.CPUAllocatable <= 0 || node.MemAllocatable <= 0 {
 		return NodeCost{Name: node.Name, InstanceType: node.InstanceType}, nil, nil
 	}
@@ -186,9 +238,6 @@ func (a *Analyzer) calculateNodeCost(ctx context.Context, node collector.NodeInf
 	if np == nil {
 		return NodeCost{Name: node.Name, InstanceType: node.InstanceType}, nil, nil
 	}
-
-	cpuRequested := resourcePercentage(sumPodCPU(node.Pods), node.CPUAllocatable)
-	memRequested := resourcePercentage(sumPodMemory(node.Pods), node.MemAllocatable)
 
 	podEfficiencies := calculatePodEfficiencies(node.Pods, np, hasPrometheus)
 
@@ -212,26 +261,34 @@ func (a *Analyzer) calculateNodeCost(ctx context.Context, node collector.NodeInf
 		idlePercent = idleCostHourly / np.HourlyTotal
 	}
 
-	return NodeCost{
-		Name:            node.Name,
-		InstanceType:    node.InstanceType,
-		Region:          node.Region,
-		IsSpot:          node.IsSpot,
-		HourlyPrice:     np.HourlyTotal,
-		MonthlyPrice:    np.HourlyTotal * hoursPerMonth,
-		PodCount:        len(node.Pods),
-		CPUCostPerCore:  np.CPUCostPerCore,
-		RAMCostPerGiB:   np.RAMCostPerGiB,
-		GPUCostPerUnit:  np.GPUCostPerUnit,
-		GPUCount:        node.GPUCount,
-		CPURequested:    cpuRequested,
-		MemRequested:    memRequested,
-		IdleCostHourly:  idleCostHourly,
-		IdleCostMonthly: idleCostHourly * hoursPerMonth,
-		IdlePercent:     idlePercent,
-		CPUIdleCost:     cpuIdleHourly * hoursPerMonth,
-		RAMIdleCost:     ramIdleHourly * hoursPerMonth,
-	}, podEfficiencies, nil
+	nc := NodeCost{
+		Name:           node.Name,
+		InstanceType:   node.InstanceType,
+		Region:         node.Region,
+		IsSpot:         node.IsSpot,
+		HourlyPrice:    np.HourlyTotal,
+		MonthlyPrice:   np.HourlyTotal * hoursPerMonth,
+		PodCount:       len(node.Pods),
+		CPUCostPerCore: np.CPUCostPerCore,
+		RAMCostPerGiB:  np.RAMCostPerGiB,
+		GPUCostPerUnit: np.GPUCostPerUnit,
+		GPUCount:       node.GPUCount,
+	}
+	if !idleEstablished {
+		return nc, podEfficiencies, nil
+	}
+
+	cpuRequested := resourcePercentage(sumPodCPU(node.Pods), node.CPUAllocatable)
+	memRequested := resourcePercentage(sumPodMemory(node.Pods), node.MemAllocatable)
+	idleCostMonthly := idleCostHourly * hoursPerMonth
+	nc.CPURequested = &cpuRequested
+	nc.MemRequested = &memRequested
+	nc.IdleCostHourly = &idleCostHourly
+	nc.IdleCostMonthly = &idleCostMonthly
+	nc.IdlePercent = &idlePercent
+	nc.CPUIdleCost = cpuIdleHourly * hoursPerMonth
+	nc.RAMIdleCost = ramIdleHourly * hoursPerMonth
+	return nc, podEfficiencies, nil
 }
 
 func calculatePodEfficiencies(pods []collector.PodInfo, np *pricing.NodePricing, hasPrometheus bool) []PodEfficiency {
@@ -346,14 +403,14 @@ func resourcePercentage(used, total int64) float64 {
 	return float64(used) / float64(total)
 }
 
-func recommendationFor(nc NodeCost) string {
+func recommendationFor(nc NodeCost, idlePercent float64) string {
 	if nc.PodCount == 0 {
 		return "Node has no pods - consider removing or cordoning"
 	}
-	if nc.IdlePercent > 0.9 {
+	if idlePercent > 0.9 {
 		return "Very high idle (>90%) - consider smaller instance type"
 	}
-	if !nc.IsSpot && nc.IdlePercent > 0.7 {
+	if !nc.IsSpot && idlePercent > 0.7 {
 		return "High idle on on-demand - consider spot instances"
 	}
 	return "Review workload placement"
@@ -453,6 +510,7 @@ func assignWorkloadCosts(workloads []collector.WorkloadInfo, pods []PodEfficienc
 		var totalReplicas int32
 		for _, e := range entries {
 			totalReplicas += e.replicas
+			workloads[e.index].CostEstimated = true
 		}
 		if totalReplicas == 0 {
 			continue

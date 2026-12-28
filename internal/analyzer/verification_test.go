@@ -102,7 +102,7 @@ func TestCostAllocationFormula(t *testing.T) {
 
 	// 4. Sum of all pod costs + idle = total node cost
 	totalPodCost := webPod.MonthlyCost + apiPod.MonthlyCost
-	totalIdleCost := report.TotalIdleCost
+	totalIdleCost := *report.TotalIdleCost
 	totalAccountedFor := totalPodCost + totalIdleCost
 
 	if math.Abs(totalAccountedFor-expectedMonthlyCost) > tol {
@@ -254,9 +254,9 @@ func TestMultiNodeMultiNamespace(t *testing.T) {
 		}
 	}
 
-	if math.Abs((totalPodCost+report.TotalIdleCost)-expectedTotal) > tol {
+	if math.Abs((totalPodCost+*report.TotalIdleCost)-expectedTotal) > tol {
 		t.Errorf("Pods ($%.2f) + Idle ($%.2f) = $%.2f, expected $%.2f",
-			totalPodCost, report.TotalIdleCost, totalPodCost+report.TotalIdleCost, expectedTotal)
+			totalPodCost, *report.TotalIdleCost, totalPodCost+*report.TotalIdleCost, expectedTotal)
 	}
 
 	// Namespace check

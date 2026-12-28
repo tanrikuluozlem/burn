@@ -13,14 +13,18 @@ import (
 const maxBlockText = 2900
 
 func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *Message {
-	idlePercent := 0.0
-	if report.MonthlyCost > 0 {
-		idlePercent = (report.TotalIdleCost / report.MonthlyCost) * 100
+	idleText := "unavailable (namespaced analysis)"
+	if report.TotalIdleCost != nil {
+		idlePercent := 0.0
+		if report.MonthlyCost > 0 {
+			idlePercent = (*report.TotalIdleCost / report.MonthlyCost) * 100
+		}
+		idleText = fmt.Sprintf("$%.2f (%.0f%%)", *report.TotalIdleCost, idlePercent)
 	}
 
 	// Header with summary
-	summaryText := fmt.Sprintf("💰 *Monthly:* $%.2f | *Idle:* $%.2f (%.0f%%)\n📦 *Nodes:* %d | *Pods:* %d",
-		report.MonthlyCost, report.TotalIdleCost, idlePercent,
+	summaryText := fmt.Sprintf("💰 *Monthly:* $%.2f | *Idle:* %s\n📦 *Nodes:* %d | *Pods:* %d",
+		report.MonthlyCost, idleText,
 		report.TotalNodes, report.TotalPods)
 
 	blocks := []Block{
@@ -48,8 +52,13 @@ func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *
 			if n.IsSpot {
 				spot = " spot"
 			}
+			if n.IdlePercent == nil {
+				nodeLines = append(nodeLines, fmt.Sprintf("• `%s` %s%s - $%.2f/mo",
+					output.Truncate(n.Name, 35), n.InstanceType, spot, n.MonthlyPrice))
+				continue
+			}
 			nodeLines = append(nodeLines, fmt.Sprintf("• `%s` %s%s - $%.2f/mo (%.0f%% idle)",
-				output.Truncate(n.Name, 35), n.InstanceType, spot, n.MonthlyPrice, n.IdlePercent*100))
+				output.Truncate(n.Name, 35), n.InstanceType, spot, n.MonthlyPrice, *n.IdlePercent*100))
 		}
 
 		blocks = append(blocks, splitSectionBlocks("*Nodes:*\n"+strings.Join(nodeLines, "\n"))...)
@@ -70,8 +79,8 @@ func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *
 					ns.Name, ns.PodCount, ns.MonthlyCost))
 			}
 		}
-		if report.TotalIdleCost > 0 {
-			nsLines = append(nsLines, fmt.Sprintf("• _Idle (unallocated)_ — $%.2f/mo", report.TotalIdleCost))
+		if report.TotalIdleCost != nil && *report.TotalIdleCost > 0 {
+			nsLines = append(nsLines, fmt.Sprintf("• _Idle (unallocated)_ — $%.2f/mo", *report.TotalIdleCost))
 		}
 		nsLines = append(nsLines, fmt.Sprintf("*Total: $%.2f/mo*", report.MonthlyCost))
 		blocks = append(blocks, splitSectionBlocks("*Cost by Namespace:*\n"+strings.Join(nsLines, "\n"))...)
@@ -128,6 +137,11 @@ func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *
 				sourceLabel = "Spot Advisor"
 			}
 			spotText += fmt.Sprintf(" — save $%.2f/mo (%.0f%% discount, %s)", report.SpotSavings, discount*100, sourceLabel)
+			if report.SpotSavingsPartial {
+				spotText += " _(partial: workloads with unestablished evidence are not counted)_"
+			}
+		} else if report.SpotSavingsPartial {
+			spotText += " — _savings not counted: no spot-ready workload could be established_"
 		}
 		blocks = append(blocks, Block{
 			Type: "section",
@@ -148,7 +162,7 @@ func FormatCostReport(report *analyzer.CostReport, suppressLegacySavings bool) *
 		},
 	})
 
-	if report.WasteAnalysis.PotentialSavings > 0 && !suppressLegacySavings {
+	if report.WasteAnalysis != nil && report.WasteAnalysis.PotentialSavings > 0 && !suppressLegacySavings {
 		blocks = append(blocks, Block{
 			Type: "section",
 			Text: &TextObject{
@@ -197,7 +211,14 @@ func FormatAIReport(report *advisor.Report) *Message {
 		savingsLines = append(savingsLines, fmt.Sprintf("Rightsizing allocation opportunity: $%.2f/mo", report.RightSizingSavings))
 	}
 	if report.SpotSavings > 0 {
-		savingsLines = append(savingsLines, fmt.Sprintf("Spot pricing opportunity: $%.2f/mo", report.SpotSavings))
+		line := fmt.Sprintf("Spot pricing opportunity: $%.2f/mo", report.SpotSavings)
+		if report.SpotSavingsPartial {
+			line += " (partial: workloads with unestablished evidence are not counted)"
+		}
+		savingsLines = append(savingsLines, line)
+	} else if report.SpotSavingsPartial {
+		savingsLines = append(savingsLines,
+			"Spot pricing opportunity: not counted (workload costs unestablished)")
 	}
 	if report.ConsolidationSavings > 0 {
 		savingsLines = append(savingsLines, fmt.Sprintf("Consolidation opportunity: $%.2f/mo", report.ConsolidationSavings))

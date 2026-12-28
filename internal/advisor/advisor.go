@@ -92,6 +92,7 @@ func (a *Advisor) Analyze(ctx context.Context, report *analyzer.CostReport, focu
 		Summary:               summary,
 		TotalPotentialSavings: savings.TotalSavings(),
 		SpotSavings:           savings.ApplicableSavings(savings.SpotConversion),
+		SpotSavingsPartial:    report.SpotSavingsPartial,
 		ConsolidationSavings:  savings.ApplicableSavings(savings.NodeConsolidation),
 		RightSizingSavings:    savings.ApplicableSavings(savings.RightSizing),
 		GeneratedAt:           time.Now().UTC(),
@@ -179,9 +180,14 @@ func buildPrompt(report *analyzer.CostReport) string {
 		if n.IsSpot {
 			spot = "spot"
 		}
+		if n.CPURequested == nil || n.MemRequested == nil ||
+			n.IdlePercent == nil || n.IdleCostMonthly == nil {
+			nodeSummary += fmt.Sprintf("• %s — %s %s — $%.2f/mo\n", n.Name, n.InstanceType, spot, n.MonthlyPrice)
+			continue
+		}
 		nodeSummary += fmt.Sprintf("• %s — %s %s — $%.2f/mo — %.0f%% CPU requested — %.0f%% MEM requested — %.0f%% idle — $%.2f/mo idle cost\n",
 			n.Name, n.InstanceType, spot, n.MonthlyPrice,
-			n.CPURequested*100, n.MemRequested*100, n.IdlePercent*100, n.IdleCostMonthly)
+			*n.CPURequested*100, *n.MemRequested*100, *n.IdlePercent*100, *n.IdleCostMonthly)
 	}
 
 	// Pre-calculated namespace summary
@@ -358,14 +364,14 @@ func (a *Advisor) buildAskPrompt(report *analyzer.CostReport, question string, e
 	}
 
 	var opportunities []string
-	if report.TotalIdleCost > 0 {
-		opportunities = append(opportunities, fmt.Sprintf("• Idle capacity: $%.2f/mo (not directly realizable — depends on scheduling and autoscaler)", report.TotalIdleCost))
+	if report.TotalIdleCost != nil && *report.TotalIdleCost > 0 {
+		opportunities = append(opportunities, fmt.Sprintf("• Idle capacity: $%.2f/mo (not directly realizable — depends on scheduling and autoscaler)", *report.TotalIdleCost))
 	}
 	if report.SpotSavings > 0 {
 		opportunities = append(opportunities, fmt.Sprintf("• Spot opportunity: $%.2f/mo", report.SpotSavings))
 	}
 	wa := report.WasteAnalysis
-	if wa.PotentialSavings > 0 {
+	if wa != nil && wa.PotentialSavings > 0 {
 		opportunities = append(opportunities, fmt.Sprintf("• Consolidation potential: $%.2f/mo", wa.PotentialSavings))
 	}
 	opportunitySection := ""

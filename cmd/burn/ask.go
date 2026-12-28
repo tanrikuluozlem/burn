@@ -119,7 +119,7 @@ func runAsk(cmd *cobra.Command, args []string) error {
 				end := time.Now().UTC().Add(-dataDelay)
 				start := end.AddDate(0, 0, -7)
 				estimatedCosts, pvEstimates, lbEstimates := billing.BuildEstimateMaps(report)
-				result, err := billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, 7)
+				result, err := billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, 7)
 				if err == nil {
 					billing.EnrichCoverageGaps(ctx, result.CoverageGaps, pp)
 					if data, err := json.Marshal(result); err == nil {

@@ -102,7 +102,7 @@ func TestBuildPromptNoSavingsValues(t *testing.T) {
 	report := &analyzer.CostReport{
 		MetricsSource: "prometheus",
 		Nodes: []analyzer.NodeCost{
-			{Name: "node-1", MonthlyPrice: 100, IdlePercent: 0.40},
+			{Name: "node-1", MonthlyPrice: 100, IdlePercent: f64(0.40)},
 		},
 		Namespaces: []analyzer.NamespaceCost{
 			{Name: "default", PodCount: 1, MonthlyCost: 50},
@@ -282,9 +282,9 @@ func TestBuildAskPromptNoRightsizingWithoutPeriod(t *testing.T) {
 
 func TestBuildAskPromptOpportunities(t *testing.T) {
 	report := &analyzer.CostReport{
-		TotalIdleCost: 113.98,
+		TotalIdleCost: f64(113.98),
 		SpotSavings:   36.43,
-		WasteAnalysis: analyzer.WasteAnalysis{PotentialSavings: 37.14},
+		WasteAnalysis: &analyzer.WasteAnalysis{PotentialSavings: 37.14},
 	}
 	prompt := (&Advisor{}).buildAskPrompt(report, "test")
 	if !strings.Contains(prompt, "BURN-REPORTED OPPORTUNITIES") {

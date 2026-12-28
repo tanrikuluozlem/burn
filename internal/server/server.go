@@ -247,9 +247,13 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	idlePercent := 0.0
-	if report.MonthlyCost > 0 {
-		idlePercent = (report.TotalIdleCost / report.MonthlyCost) * 100
+	idleText := "unavailable (namespaced analysis)"
+	if report.TotalIdleCost != nil {
+		idlePercent := 0.0
+		if report.MonthlyCost > 0 {
+			idlePercent = (*report.TotalIdleCost / report.MonthlyCost) * 100
+		}
+		idleText = fmt.Sprintf("$%.2f (%.0f%%)", *report.TotalIdleCost, idlePercent)
 	}
 
 	header := "*Kubernetes Cost Report*"
@@ -257,10 +261,10 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		header = fmt.Sprintf("*Kubernetes Cost Report (%s avg)*", report.Period)
 	}
 	summary := fmt.Sprintf("%s\n"+
-		"💰 Monthly: $%.2f | Idle: $%.2f (%.0f%%)\n"+
+		"💰 Monthly: $%.2f | Idle: %s\n"+
 		"📦 Nodes: %d | Pods: %d",
 		header,
-		report.MonthlyCost, report.TotalIdleCost, idlePercent,
+		report.MonthlyCost, idleText,
 		report.TotalNodes, report.TotalPods)
 
 	hasPrometheus := report.MetricsSource == "prometheus"
@@ -276,8 +280,8 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 				summary += fmt.Sprintf("\n• `%s` — %d pods — $%.2f/mo", ns.Name, ns.PodCount, ns.MonthlyCost)
 			}
 		}
-		if report.TotalIdleCost > 0 {
-			summary += fmt.Sprintf("\n• _Idle (unallocated)_ — $%.2f/mo", report.TotalIdleCost)
+		if report.TotalIdleCost != nil && *report.TotalIdleCost > 0 {
+			summary += fmt.Sprintf("\n• _Idle (unallocated)_ — $%.2f/mo", *report.TotalIdleCost)
 		}
 		summary += fmt.Sprintf("\n*Total: $%.2f/mo*", report.MonthlyCost)
 	}
@@ -310,6 +314,12 @@ func (s *Server) handleAnalyze(ctx context.Context) (string, error) {
 		total := len(report.SpotReadiness)
 		if report.SpotSavings > 0 {
 			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready — save $%.2f/mo", ready, total, report.SpotSavings)
+			if report.SpotSavingsPartial {
+				summary += " _(partial: workloads with unestablished evidence are not counted)_"
+			}
+		} else if report.SpotSavingsPartial {
+			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready — "+
+				"_savings not counted: no spot-ready workload could be established_", ready, total)
 		} else {
 			summary += fmt.Sprintf("\n\n*Spot Readiness:* %d/%d workloads spot-ready", ready, total)
 		}
@@ -386,7 +396,7 @@ func (s *Server) handleReconcile(ctx context.Context, text string) (string, erro
 			return fmt.Sprintf("Azure connection failed: %v", err), nil
 		}
 		estimatedCosts, pvEstimates, lbEstimates := billing.BuildEstimateMaps(report)
-		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, float64(ra.days))
+		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, float64(ra.days))
 		if err != nil {
 			return fmt.Sprintf("Azure cost query failed: %v", err), nil
 		}
@@ -445,7 +455,7 @@ func (s *Server) handleReconcile(ctx context.Context, text string) (string, erro
 			n.NodeName, n.PricingTerm, n.EstimatedMonthlyCost, n.ActualCost, diff)
 	}
 
-	if len(result.Disks) > 0 || len(result.OrphanedDisks) > 0 {
+	if len(result.Disks) > 0 || len(result.OrphanedDisks) > 0 || len(result.UnverifiedDisks) > 0 {
 		summary += "\n\n*Storage:*"
 		for _, d := range result.Disks {
 			label := d.PVCNamespace + "/" + d.PVCName
@@ -456,6 +466,10 @@ func (s *Server) handleReconcile(ctx context.Context, text string) (string, erro
 		}
 		for _, d := range result.OrphanedDisks {
 			summary += fmt.Sprintf("\n• `%s` _(orphaned)_ — $%.2f/mo", d.DiskName, d.ActualCost)
+		}
+		for _, d := range result.UnverifiedDisks {
+			summary += fmt.Sprintf("\n• `%s` _(unverified — cluster disk discovery incomplete)_ — $%.2f/mo",
+				d.DiskName, d.ActualCost)
 		}
 	}
 
@@ -515,7 +529,7 @@ func (s *Server) getReconciliationContext(ctx context.Context, report *analyzer.
 		if err != nil {
 			return ""
 		}
-		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, 7)
+		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, 7)
 		if err != nil {
 			return ""
 		}

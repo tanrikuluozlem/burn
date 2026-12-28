@@ -147,7 +147,7 @@ func runReconcile(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(os.Stderr, "Querying Azure Cost Management (%s to %s)...\n",
 			start.Format("Jan 2"), end.Format("Jan 2, 2006"))
 		estimatedCosts, pvEstimates, lbEstimates := billing.BuildEstimateMaps(report)
-		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, start, end, float64(curDays))
+		result, err = billing.ReconcileAzure(ctx, azureClient, info.Nodes, estimatedCosts, report.Namespaces, info.PVCs, pvEstimates, info.LoadBalancers, lbEstimates, info.Discovery, start, end, float64(curDays))
 		if err != nil {
 			return err
 		}
@@ -305,7 +305,7 @@ func outputReconcileTable(r *billing.ReconciliationReport, provider string) {
 		}
 	}
 
-	if len(r.Disks) > 0 || len(r.OrphanedDisks) > 0 {
+	if len(r.Disks) > 0 || len(r.OrphanedDisks) > 0 || len(r.UnverifiedDisks) > 0 {
 		fmt.Println("\nSTORAGE")
 		fmt.Println("───────")
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -324,7 +324,15 @@ func outputReconcileTable(r *billing.ReconciliationReport, provider string) {
 			fmt.Fprintf(w, "%s\t%s\t—\t$%.2f\t—\n",
 				ofmt.Truncate(d.DiskName, 25), "(orphaned)", d.ActualCost)
 		}
+		for _, d := range r.UnverifiedDisks {
+			fmt.Fprintf(w, "%s\t%s\t—\t$%.2f\t—\n",
+				ofmt.Truncate(d.DiskName, 25), "(unverified)", d.ActualCost)
+		}
 		w.Flush()
+		if len(r.UnverifiedDisks) > 0 {
+			fmt.Println("\nunverified: the cluster's claim or volume listing did not complete, so these " +
+				"are billed volumes Burn cannot account for — not volumes shown to be orphaned")
+		}
 	}
 
 	if len(r.LoadBalancers) > 0 {
@@ -335,14 +343,24 @@ func outputReconcileTable(r *billing.ReconciliationReport, provider string) {
 		for _, lb := range r.LoadBalancers {
 			diff := fmtDiff(lb.EstimatedCost, lb.ActualCost)
 			svc := lb.ServiceNamespace + "/" + lb.ServiceName
-			if lb.IsOrphaned {
+			switch {
+			case lb.IsOrphaned:
 				svc = "(orphaned)"
+			case lb.MatchMethod == "unverified":
+				svc = "(unverified)"
 			}
 			fmt.Fprintf(w, "%s\t%s\t$%.2f\t$%.2f\t%s\n",
 				ofmt.Truncate(lb.LBName, 25), ofmt.Truncate(svc, 25),
 				lb.EstimatedCost, lb.ActualCost, diff)
 		}
 		w.Flush()
+		for _, lb := range r.LoadBalancers {
+			if lb.MatchMethod == "unverified" {
+				fmt.Println("\nunverified: cluster load balancer discovery did not complete, so these " +
+					"are not shown to be orphaned — re-run once the cluster reads cleanly")
+				break
+			}
+		}
 	}
 
 	if len(r.PublicIPs) > 0 {

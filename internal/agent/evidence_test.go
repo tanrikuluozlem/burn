@@ -10,6 +10,7 @@ import (
 	"github.com/tanrikuluozlem/burn/internal/advisor"
 	"github.com/tanrikuluozlem/burn/internal/analyzer"
 	"github.com/tanrikuluozlem/burn/internal/collector"
+	"github.com/tanrikuluozlem/burn/internal/patch"
 	"github.com/tanrikuluozlem/burn/internal/plan"
 )
 
@@ -805,5 +806,50 @@ func TestCandidateSavingsWithheldWhenInventoryIsUnavailable(t *testing.T) {
 	// The advisor figure does not depend on the replica count.
 	if w.AdvisorPodSavingsMonthly == nil {
 		t.Error("the advisor figure should still be reported")
+	}
+}
+
+// The candidate a plan proposes is the figure its saving is priced from.
+func TestCandidateSavingsPriceTheQuantisedCandidate(t *testing.T) {
+	pod := overProvisionedPod("prod", "api-1", "Deployment", "api")
+	pod.CPUUsage, pod.CPUP95Usage, pod.CPUEfficiency = 0.0003432852119285, 0.0003432852119285, 0.0002
+	pod.MemoryP95Usage, pod.MemEfficiency = 1234567891, 0.1
+
+	w := decodeWorkloadEvidence(t, mustBuildWith(t, workloadReport(pod), infoFor(pod))).Workloads[0]
+	if w.CandidateCPUMillicores == nil || w.CandidateMemBytes == nil ||
+		w.CandidateCPUSavingsMonthly == nil || w.CandidateMemSavingsMonthly == nil ||
+		w.CandidateAllocationSavingsMonthly == nil {
+		t.Fatalf("evidence is missing a candidate or its pricing: %+v", w)
+	}
+
+	cpu, mem := *w.CandidateCPUMillicores, *w.CandidateMemBytes
+	for _, v := range []float64{cpu, mem} {
+		if v != math.Trunc(v) {
+			t.Fatalf("candidate %v is not a whole unit", v)
+		}
+	}
+
+	wantCPU := pod.CPUCost * (float64(pod.CPURequest) - cpu) / float64(pod.CPURequest)
+	wantMem := pod.RAMCost * (float64(pod.MemRequest) - mem) / float64(pod.MemRequest)
+	if !closeTo(*w.CandidateCPUSavingsMonthly, wantCPU) {
+		t.Errorf("cpu savings = %v, want %v priced from %v millicores", *w.CandidateCPUSavingsMonthly, wantCPU, cpu)
+	}
+	if !closeTo(*w.CandidateMemSavingsMonthly, wantMem) {
+		t.Errorf("memory savings = %v, want %v priced from %v bytes", *w.CandidateMemSavingsMonthly, wantMem, mem)
+	}
+	if !closeTo(*w.CandidateAllocationSavingsMonthly, wantCPU+wantMem) {
+		t.Errorf("allocation savings = %v, want %v", *w.CandidateAllocationSavingsMonthly, wantCPU+wantMem)
+	}
+
+	got, _, err := patch.Requests(plan.Resources{
+		CPUMillicores: &plan.Value{Amount: cpu},
+		MemoryBytes:   &plan.Value{Amount: mem},
+	})
+	if err != nil {
+		t.Fatalf("the quantised candidate is not expressible: %v", err)
+	}
+	// CPU renders in millicores and memory in bytes; both must survive unchanged.
+	if got["cpu"] != "1m" || got["memory"] != "1851851837" {
+		t.Errorf("requests = %v, want cpu 1m and memory 1851851837", got)
 	}
 }

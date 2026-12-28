@@ -1,6 +1,7 @@
 package advisor
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -555,5 +556,78 @@ func TestMeasuredZeroUtilizationStillQualifies(t *testing.T) {
 	}
 	if slices.Contains(rs.AffectedNodes, "unpriced") {
 		t.Errorf("AffectedNodes = %v, want the unmeasured node excluded", rs.AffectedNodes)
+	}
+}
+
+// Kubernetes cannot express a request finer than one millicore or one byte, so
+// a recommendation is rounded up before it is priced.
+func TestRecommendationsQuantiseToWholeUnits(t *testing.T) {
+	tests := []struct {
+		name     string
+		cpuP95   float64
+		memP95   int64
+		cpuAvail bool
+		memAvail bool
+		wantCPU  float64
+		wantMem  float64
+	}{
+		{"sub-millicore cpu rounds up", 0.0003432852119285, 0, true, false, 1, 0},
+		{"exact millicore is not inflated", 0.2, 0, true, false, 300, 0},
+		{"float noise does not cost a millicore", 0.1, 0, true, false, 150, 0},
+		{"fractional millicore rounds up", 0.333, 0, true, false, 500, 0},
+		{"odd memory byte count rounds up", 0, 1234567891, false, true, 0, 1851851837},
+		{"even memory byte count is exact", 0, 1234567890, false, true, 0, 1851851835},
+		{"zero cpu p95 yields nothing", 0, 0, true, false, 0, 0},
+		{"missing metrics yield nothing", 0, 0, false, false, 0, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := analyzer.PodEfficiency{
+				Namespace: "prod", Name: "api-1",
+				CPURequest: 2000, CPUUsage: 0.01, CPUEfficiency: 0.01, CPUCost: 40,
+				MemRequest: 4 << 30, MemUsage: 1 << 20, MemEfficiency: 0.01, RAMCost: 20,
+				CPUP95Usage: tt.cpuP95, CPUP95Available: tt.cpuAvail,
+				MemoryP95Usage: tt.memP95, MemP95Available: tt.memAvail,
+			}
+			s := CalculateSavings(&analyzer.CostReport{
+				MetricsSource: "prometheus",
+				AllPods:       []analyzer.PodEfficiency{pod},
+			}, DefaultSavingsConfig())
+			if s.RightSizing == nil || len(s.RightSizing.Pods) == 0 {
+				if tt.wantCPU != 0 || tt.wantMem != 0 {
+					t.Fatalf("no recommendation, want cpu=%v mem=%v", tt.wantCPU, tt.wantMem)
+				}
+				return
+			}
+			got := s.RightSizing.Pods[0]
+			if got.RecommendedCPUMillicores != tt.wantCPU {
+				t.Errorf("cpu = %v, want %v", got.RecommendedCPUMillicores, tt.wantCPU)
+			}
+			if got.RecommendedMemBytes != tt.wantMem {
+				t.Errorf("memory = %v, want %v", got.RecommendedMemBytes, tt.wantMem)
+			}
+			for _, v := range []float64{got.RecommendedCPUMillicores, got.RecommendedMemBytes} {
+				if v != math.Trunc(v) {
+					t.Errorf("%v is not a whole unit", v)
+				}
+			}
+		})
+	}
+}
+
+// Rounding up can reach the current request, which is no longer a reduction.
+func TestRecommendationReachingTheRequestIsNotProposed(t *testing.T) {
+	pod := analyzer.PodEfficiency{
+		Namespace: "prod", Name: "api-1",
+		CPURequest: 1, CPUUsage: 0.0004, CPUEfficiency: 0.4, CPUCost: 40,
+		CPUP95Usage: 0.0004, CPUP95Available: true, // 0.6m, rounds up to the 1m request
+	}
+	s := CalculateSavings(&analyzer.CostReport{
+		MetricsSource: "prometheus",
+		AllPods:       []analyzer.PodEfficiency{pod},
+	}, DefaultSavingsConfig())
+	if s.RightSizing != nil && len(s.RightSizing.Pods) > 0 {
+		t.Errorf("a recommendation equal to the request was proposed: %+v", s.RightSizing.Pods[0])
 	}
 }
